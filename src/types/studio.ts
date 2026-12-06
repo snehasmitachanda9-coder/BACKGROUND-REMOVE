@@ -1,6 +1,6 @@
 export type AppView = 'landing' | 'workspace';
 export type StudioTab = 'photo' | 'gif';
-export type EnginePreference = 'auto' | 'smart-key';
+export type EnginePreference = 'instant-hd' | 'deep-ai';
 
 export type BackgroundTab = 'transparent' | 'colors' | 'scenes' | 'custom';
 
@@ -35,7 +35,7 @@ export interface PhotoProject {
   originalImageData: ImageData;
   originalDataUrl: string;
   alphaMask: Uint8ClampedArray;
-  engineUsed: 'ai' | 'smart-fallback';
+  engineUsed: 'ai' | 'instant-hd';
 }
 
 export interface GifFrameItem {
@@ -51,7 +51,7 @@ export interface GifProject {
   height: number;
   frames: GifFrameItem[];
   originalDataUrl: string;
-  engineUsed: 'ai' | 'smart-fallback';
+  engineUsed: 'ai' | 'instant-hd';
   wasScaled: boolean;
   originalDimensions: { width: number; height: number };
 }

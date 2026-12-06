@@ -33,8 +33,8 @@ import {
   createSampleGifFile,
   decodeGifFile,
   encodeProcessedGifBlob,
-  exportAnimatedWebpOrVideoBlob,
   exportGifSpriteSheetBlob,
+  exportLosslessAnimatedWebpBlob,
   processGifFrames,
 } from '../utils/gifEngine';
 import {
@@ -59,7 +59,7 @@ interface WorkspaceViewProps {
 }
 
 const DEFAULT_REFINE: RefineOptions = {
-  feather: 1,
+  feather: 0,
   stickerOutline: false,
   outlineColor: '#FFFFFF',
   outlineWidth: 6,
@@ -91,7 +91,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
   pendingSampleGif,
   onConsumePendingGif,
 }) => {
-  const [enginePref, setEnginePref] = useState<EnginePreference>('auto');
+  const [enginePref, setEnginePref] = useState<EnginePreference>('instant-hd');
   const [background, setBackground] = useState<BackgroundState>(DEFAULT_BACKGROUND_STATE);
   const [refine, setRefine] = useState<RefineOptions>(DEFAULT_REFINE);
   const [brushMode, setBrushMode] = useState<BrushMode>('none');
@@ -157,7 +157,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
     return () => window.clearTimeout(timer);
   }, [activeTab, gifProject, isGifPlaying, brushMode, activeFrameIdx]);
 
-  // Process Photo Input
+  // Process Photo Input (Dual-Resolution Full-HD Pipeline)
   const processPhotoInput = useCallback(
     async (source: File | string, fileName?: string) => {
       setErrorMsg(null);
@@ -166,21 +166,23 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
       setPhotoViewMode('slider');
       setProgress({
         active: true,
-        stageLabel: 'Preparing image canvas...',
-        percent: 12,
+        stageLabel: 'Detecting subject (1/2)...',
+        percent: 20,
       });
 
       try {
-        const decoded = await fileOrUrlToImageData(source, 1600);
+        // Yield a frame so progress UI paints immediately without stalling
+        await new Promise((r) => setTimeout(r, 16));
+        const decoded = await fileOrUrlToImageData(source);
         const seg = await segmentImageData(decoded.imageData, {
           preference: enginePref,
           model: 'isnet_fp16',
-          timeoutMs: 28000,
+          timeoutMs: 3500,
           onProgress: (pct, label) => {
             setProgress({
               active: true,
               stageLabel: label,
-              percent: Math.max(15, Math.min(96, pct)),
+              percent: Math.max(20, Math.min(98, pct)),
             });
           },
         });
@@ -196,7 +198,12 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
           engineUsed: seg.engineUsed,
         };
 
-        setPhotoProject(project);
+        setPhotoProject((prev) => {
+          if (prev?.originalDataUrl.startsWith('blob:')) {
+            URL.revokeObjectURL(prev.originalDataUrl);
+          }
+          return project;
+        });
         setInitialPhotoMask(new Uint8ClampedArray(seg.alphaMask));
         setPhotoUndoStack([]);
         setPhotoRedoStack([]);
@@ -486,10 +493,10 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
     });
   };
 
-  // Export Photo PNG or JPEG
+  // Export Photo PNG or JPEG at exact original full HD/4K resolution
   const handleExportPhoto = async (format: 'png' | 'jpeg') => {
     if (!photoProject) return;
-    setExportStatus(`Rendering HD ${format.toUpperCase()}...`);
+    setExportStatus(`Rendering Full-HD ${format.toUpperCase()}...`);
     try {
       const { width, height } = photoProject;
       const outCanvas = document.createElement('canvas');
@@ -497,6 +504,9 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
       outCanvas.height = height;
       const ctx = outCanvas.getContext('2d');
       if (!ctx) throw new Error('Canvas unavailable.');
+
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
 
       if (background.tab !== 'transparent') {
         await drawBackgroundToCanvas(ctx, width, height, background);
@@ -514,7 +524,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
 
       const mime = format === 'png' ? 'image/png' : 'image/jpeg';
       const blob = await new Promise<Blob | null>((resolve) =>
-        outCanvas.toBlob(resolve, mime, 0.96)
+        outCanvas.toBlob(resolve, mime, 1.0)
       );
       if (!blob) throw new Error('Export failed.');
       downloadBlob(
@@ -528,31 +538,32 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
     }
   };
 
-  // Export Animated GIF, Sprite Sheet, or WebM
-  const handleExportGif = async (format: 'gif' | 'sprite' | 'webm') => {
+  // Export Animated GIF, Lossless Animated WebP, or Sprite Sheet
+  const handleExportGif = async (format: 'gif' | 'webp' | 'sprite') => {
     if (!gifProject) return;
     try {
       if (format === 'gif') {
-        setExportStatus('Encoding GIF (0%)...');
+        setExportStatus('Encoding HD GIF (0%)...');
         const blob = await encodeProcessedGifBlob(
           gifProject.frames,
           refine,
           background,
-          (pct) => setExportStatus(`Encoding GIF (${pct}%)...`)
+          (pct) => setExportStatus(`Encoding HD GIF (${pct}%)...`)
         );
         downloadBlob(blob, `${baseFileName(gifProject.fileName)}-magiccut.gif`);
-      } else if (format === 'sprite') {
+      } else if (format === 'webp') {
+        setExportStatus('Encoding Lossless Animated WebP (0%)...');
+        const { blob, ext } = await exportLosslessAnimatedWebpBlob(
+          gifProject.frames,
+          refine,
+          background,
+          (pct) => setExportStatus(`Encoding Lossless Animated WebP (${pct}%)...`)
+        );
+        downloadBlob(blob, `${baseFileName(gifProject.fileName)}-magiccut.${ext}`);
+      } else {
         setExportStatus('Building PNG Sprite Sheet...');
         const blob = await exportGifSpriteSheetBlob(gifProject.frames, refine, background);
         downloadBlob(blob, `${baseFileName(gifProject.fileName)}-spritesheet.png`);
-      } else {
-        setExportStatus('Recording Animated Video...');
-        const { blob, ext } = await exportAnimatedWebpOrVideoBlob(
-          gifProject.frames,
-          refine,
-          background
-        );
-        downloadBlob(blob, `${baseFileName(gifProject.fileName)}-magiccut.${ext}`);
       }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'GIF export failed.');
@@ -624,8 +635,8 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
               onChange={(e) => setEnginePref(e.target.value as EnginePreference)}
               className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
             >
-              <option value="auto">AI ONNX + Smart Fallback</option>
-              <option value="smart-key">Instant Smart Edge Key</option>
+              <option value="instant-hd">⚡ Instant Smart Cutout (HD 1-2 Sec)</option>
+              <option value="deep-ai">🧠 Deep AI ONNX (3.5s Max)</option>
             </select>
           </label>
 
@@ -760,8 +771,8 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
             </h2>
             <p className="mt-2 max-w-md text-sm text-slate-600">
               {activeTab === 'photo'
-                ? 'Supports JPG, PNG, WebP, and BMP files at full resolution. Processed 100% locally in your browser.'
-                : 'Supports any animated .gif file. Decodes all frames, preserves timing, and auto-scales oversized GIFs above 800px.'}
+                ? 'Supports JPG, PNG, WebP, and BMP files at full native HD/4K resolution with zero downscaling.'
+                : 'Supports any animated .gif file up to 1080p native resolution, preserving exact frame timing and crisp edges.'}
             </p>
             <span className="mt-5 inline-flex items-center gap-2 rounded-xl bg-blue-600 px-5 py-2.5 text-sm font-semibold text-white shadow-xs">
               Select {activeTab === 'photo' ? 'Photo File' : 'Animated GIF'}
@@ -861,7 +872,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                       <>
                         {photoProject.width} × {photoProject.height} px
                         <span aria-hidden="true"> · </span>
-                        {photoProject.engineUsed === 'ai' ? 'AI Segmentation' : 'Smart Edge'}
+                        {photoProject.engineUsed === 'ai' ? 'Deep AI ONNX' : 'Instant HD Cutout'}
                       </>
                     ) : gifProject ? (
                       <>
@@ -1060,9 +1071,18 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                     <Download className="h-4 w-4" />
                     <span>
                       {background.tab === 'transparent'
-                        ? 'Download Transparent GIF'
-                        : 'Download Animated GIF'}
+                        ? 'Download HD Transparent GIF'
+                        : 'Download HD Animated GIF'}
                     </span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={Boolean(exportStatus)}
+                    onClick={() => void handleExportGif('webp')}
+                    className="inline-flex items-center gap-2 rounded-xl bg-slate-900 px-4 py-3 text-xs sm:text-sm font-semibold text-white shadow-xs transition-colors hover:bg-slate-800 disabled:opacity-60 whitespace-nowrap shrink-0"
+                  >
+                    <Download className="h-4 w-4" />
+                    <span>Download Lossless Animated WebP (Ultra-HD)</span>
                   </button>
                   <button
                     type="button"
@@ -1071,14 +1091,6 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                     className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-3 text-xs font-semibold text-slate-700 transition-colors hover:bg-slate-50 disabled:opacity-60 whitespace-nowrap shrink-0"
                   >
                     <span>PNG Sprite</span>
-                  </button>
-                  <button
-                    type="button"
-                    disabled={Boolean(exportStatus)}
-                    onClick={() => void handleExportGif('webm')}
-                    className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-3 text-xs font-semibold text-slate-700 transition-colors hover:bg-slate-50 disabled:opacity-60 whitespace-nowrap shrink-0"
-                  >
-                    <span>Animated Video</span>
                   </button>
                 </div>
               )}

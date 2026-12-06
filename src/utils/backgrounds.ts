@@ -291,6 +291,8 @@ function drawImageFitted(
   const dx = (targetW - drawW) / 2 + (offsetXPct / 100) * targetW;
   const dy = (targetH - drawH) / 2 + (offsetYPct / 100) * targetH;
 
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
   ctx.drawImage(img, dx, dy, drawW, drawH);
 }
 
