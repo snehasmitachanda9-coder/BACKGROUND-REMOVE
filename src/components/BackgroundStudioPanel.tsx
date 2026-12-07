@@ -13,7 +13,7 @@ interface BackgroundStudioPanelProps {
   onChange: (next: BackgroundState) => void;
 }
 
-export const BackgroundStudioPanel: React.FC<BackgroundStudioPanelProps> = ({
+export const BackgroundStudioPanel: React.FC<BackgroundStudioPanelProps> = React.memo(({
   bg,
   onChange,
 }) => {
@@ -360,4 +360,5 @@ export const BackgroundStudioPanel: React.FC<BackgroundStudioPanelProps> = ({
       </div>
     </section>
   );
-};
+});
+BackgroundStudioPanel.displayName = 'BackgroundStudioPanel';

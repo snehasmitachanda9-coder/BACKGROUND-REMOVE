@@ -10,7 +10,7 @@ interface BeforeAfterSliderProps {
   isTransparentBackground: boolean;
 }
 
-export const BeforeAfterSlider: React.FC<BeforeAfterSliderProps> = ({
+export const BeforeAfterSlider: React.FC<BeforeAfterSliderProps> = React.memo(({
   beforeSrc,
   afterCanvas,
   width,
@@ -20,6 +20,7 @@ export const BeforeAfterSlider: React.FC<BeforeAfterSliderProps> = ({
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const afterPreviewRef = useRef<HTMLCanvasElement | null>(null);
+  const rafRef = useRef<number | null>(null);
   const [sliderPos, setSliderPos] = useState(50);
   const [isDragging, setIsDragging] = useState(false);
 
@@ -39,7 +40,18 @@ export const BeforeAfterSlider: React.FC<BeforeAfterSliderProps> = ({
     if (!el) return;
     const rect = el.getBoundingClientRect();
     const pct = ((clientX - rect.left) / Math.max(1, rect.width)) * 100;
-    setSliderPos(Math.min(100, Math.max(0, pct)));
+    const clamped = Math.min(100, Math.max(0, pct));
+    if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
+    rafRef.current = requestAnimationFrame(() => {
+      rafRef.current = null;
+      setSliderPos(clamped);
+    });
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
+    };
   }, []);
 
   useEffect(() => {
@@ -100,11 +112,11 @@ export const BeforeAfterSlider: React.FC<BeforeAfterSliderProps> = ({
           />
         </div>
 
-        {/* Labels */}
-        <span className="pointer-events-none absolute top-3 left-3 rounded-md bg-slate-900/75 px-2.5 py-1 text-xs font-medium text-white backdrop-blur-xs">
+        {/* Labels (solid translucent without heavy backdrop-blur) */}
+        <span className="pointer-events-none absolute top-3 left-3 rounded-md bg-slate-900/90 px-2.5 py-1 text-xs font-medium text-white">
           Original
         </span>
-        <span className="pointer-events-none absolute top-3 right-3 rounded-md bg-blue-600/90 px-2.5 py-1 text-xs font-medium text-white backdrop-blur-xs">
+        <span className="pointer-events-none absolute top-3 right-3 rounded-md bg-blue-600/95 px-2.5 py-1 text-xs font-medium text-white">
           Cutout
         </span>
 
@@ -120,4 +132,5 @@ export const BeforeAfterSlider: React.FC<BeforeAfterSliderProps> = ({
       </div>
     </div>
   );
-};
+});
+BeforeAfterSlider.displayName = 'BeforeAfterSlider';

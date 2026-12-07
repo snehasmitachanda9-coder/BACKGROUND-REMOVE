@@ -38,6 +38,7 @@ import {
   processGifFrames,
 } from '../utils/gifEngine';
 import {
+  downsampleForPreview,
   fileOrUrlToImageData,
   renderCutoutLayerCanvas,
   segmentImageData,
@@ -127,6 +128,10 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
+  const photoProjectRef = useRef<PhotoProject | null>(null);
+  const gifProjectRef = useRef<GifProject | null>(null);
+  photoProjectRef.current = photoProject;
+  gifProjectRef.current = gifProject;
 
   // Scroll smoothly when user clicks Refine Brush or Backdrops from top nav
   useEffect(() => {
@@ -342,15 +347,25 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
     }
   };
 
-  // Build composited photo canvas for Before/After Slider
-  const photoCutoutCanvas = useMemo(() => {
+  // Fast interactive preview downsampled to max 1080px for 60fps slider drags (export stays 100% Full-HD)
+  const photoPreviewSource = useMemo(() => {
     if (!photoProject) return null;
-    return renderCutoutLayerCanvas(
+    return downsampleForPreview(
       photoProject.originalImageData,
       photoProject.alphaMask,
+      1080
+    );
+  }, [photoProject]);
+
+  // Build composited photo canvas for Before/After Slider
+  const photoCutoutCanvas = useMemo(() => {
+    if (!photoPreviewSource) return null;
+    return renderCutoutLayerCanvas(
+      photoPreviewSource.imageData,
+      photoPreviewSource.alphaMask,
       refine
     );
-  }, [photoProject, refine]);
+  }, [photoPreviewSource, refine]);
 
   // CSS background preview style for BeforeAfterSlider container
   const sliderBackgroundStyle = useMemo<React.CSSProperties>(() => {
@@ -386,37 +401,54 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
   }, [background]);
 
   // Brush Undo/Redo handlers
-  const handlePhotoStrokeStart = () => {
-    if (!photoProject) return;
-    setPhotoUndoStack((prev) => [...prev.slice(-19), new Uint8ClampedArray(photoProject.alphaMask)]);
+  const handlePhotoStrokeStart = useCallback(() => {
+    const current = photoProjectRef.current;
+    if (!current) return;
+    setPhotoUndoStack((prev) => [
+      ...prev.slice(-19),
+      new Uint8ClampedArray(current.alphaMask),
+    ]);
     setPhotoRedoStack([]);
-  };
+  }, []);
 
-  const handlePhotoMaskChange = (nextMask: Uint8ClampedArray) => {
+  const handlePhotoMaskChange = useCallback((nextMask: Uint8ClampedArray) => {
     setPhotoProject((prev) => (prev ? { ...prev, alphaMask: nextMask } : null));
-  };
+  }, []);
 
-  const handleGifStrokeStart = () => {
-    if (!gifProject) return;
-    const frame = gifProject.frames[activeFrameIdx];
-    if (!frame) return;
+  const handleGifStrokeStart = useCallback(() => {
     setIsGifPlaying(false);
+    const frame = gifProjectRef.current?.frames[activeFrameIdx];
+    if (!frame) return;
     setGifUndoStack((prev) => [
       ...prev.slice(-19),
       { frameIdx: activeFrameIdx, mask: new Uint8ClampedArray(frame.alphaMask) },
     ]);
     setGifRedoStack([]);
-  };
+  }, [activeFrameIdx]);
 
-  const handleGifMaskChange = (nextMask: Uint8ClampedArray) => {
-    setGifProject((prev) => {
-      if (!prev) return null;
-      const updatedFrames = prev.frames.map((f, idx) =>
-        idx === activeFrameIdx ? { ...f, alphaMask: nextMask } : f
-      );
-      return { ...prev, frames: updatedFrames };
-    });
-  };
+  const handleGifMaskChange = useCallback(
+    (nextMask: Uint8ClampedArray) => {
+      setGifProject((prev) => {
+        if (!prev) return null;
+        const updatedFrames = prev.frames.map((f, idx) =>
+          idx === activeFrameIdx ? { ...f, alphaMask: nextMask } : f
+        );
+        return { ...prev, frames: updatedFrames };
+      });
+    },
+    [activeFrameIdx]
+  );
+
+  const handleBrushModeChange = useCallback(
+    (mode: BrushMode) => {
+      setBrushMode(mode);
+      if (mode !== 'none') {
+        if (activeTab === 'photo') setPhotoViewMode('brush');
+        if (activeTab === 'gif') setIsGifPlaying(false);
+      }
+    },
+    [activeTab]
+  );
 
   const handleUndo = () => {
     if (activeTab === 'photo' && photoProject && photoUndoStack.length > 0) {
@@ -1105,13 +1137,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
           <aside className="lg:col-span-5 xl:col-span-4 space-y-5">
             <RefineControlsPanel
               brushMode={brushMode}
-              onBrushModeChange={(mode) => {
-                setBrushMode(mode);
-                if (mode !== 'none') {
-                  if (activeTab === 'photo') setPhotoViewMode('brush');
-                  if (activeTab === 'gif') setIsGifPlaying(false);
-                }
-              }}
+              onBrushModeChange={handleBrushModeChange}
               brushSize={brushSize}
               onBrushSizeChange={setBrushSize}
               zoom={zoom}

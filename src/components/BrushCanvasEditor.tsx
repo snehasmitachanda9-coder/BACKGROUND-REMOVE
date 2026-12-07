@@ -1,7 +1,7 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef } from 'react';
 import type { BackgroundState, BrushMode, RefineOptions } from '../types/studio';
 import { drawBackgroundToCanvas } from '../utils/backgrounds';
-import { renderCutoutLayerCanvas } from '../utils/segmentation';
+import { downsampleForPreview, renderCutoutLayerCanvas } from '../utils/segmentation';
 
 interface BrushCanvasEditorProps {
   originalImageData: ImageData;
@@ -17,7 +17,7 @@ interface BrushCanvasEditorProps {
   onMaskChange: (nextMask: Uint8ClampedArray) => void;
 }
 
-export const BrushCanvasEditor: React.FC<BrushCanvasEditorProps> = ({
+export const BrushCanvasEditor: React.FC<BrushCanvasEditorProps> = React.memo(({
   originalImageData,
   alphaMask,
   width,
@@ -32,18 +32,30 @@ export const BrushCanvasEditor: React.FC<BrushCanvasEditorProps> = ({
 }) => {
   const displayCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const bgCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const ghostCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const cursorRingRef = useRef<HTMLDivElement | null>(null);
   const workingMaskRef = useRef<Uint8ClampedArray>(alphaMask);
   const isDrawingRef = useRef(false);
   const lastPosRef = useRef<{ x: number; y: number } | null>(null);
-  const [cursorInfo, setCursorInfo] = useState<{
-    x: number;
-    y: number;
-    visible: boolean;
-  }>({ x: 0, y: 0, visible: false });
+  const rafCompositeRef = useRef<number | null>(null);
 
   useEffect(() => {
     workingMaskRef.current = alphaMask;
   }, [alphaMask]);
+
+  // Pre-build ghost hint canvas once per image instead of allocating on every frame
+  useMemo(() => {
+    if (typeof document === 'undefined') return null;
+    const ghost = document.createElement('canvas');
+    ghost.width = width;
+    ghost.height = height;
+    const gCtx = ghost.getContext('2d');
+    if (gCtx) {
+      gCtx.putImageData(originalImageData, 0, 0);
+    }
+    ghostCanvasRef.current = ghost;
+    return ghost;
+  }, [originalImageData, width, height]);
 
   // Render background layer whenever background state or dimensions change
   const renderBackgroundLayer = useCallback(async () => {
@@ -74,38 +86,54 @@ export const BrushCanvasEditor: React.FC<BrushCanvasEditorProps> = ({
         ctx.drawImage(bgCanvasRef.current, 0, 0);
       }
 
-      // Faint ghost hint of original image while Restore Brush is active
-      if (brushMode === 'restore') {
-        const ghostCanvas = document.createElement('canvas');
-        ghostCanvas.width = width;
-        ghostCanvas.height = height;
-        const gCtx = ghostCanvas.getContext('2d');
-        if (gCtx) {
-          gCtx.putImageData(originalImageData, 0, 0);
-          ctx.save();
-          ctx.globalAlpha = 0.18;
-          ctx.drawImage(ghostCanvas, 0, 0);
-          ctx.restore();
-        }
+      if (brushMode === 'restore' && ghostCanvasRef.current) {
+        ctx.save();
+        ctx.globalAlpha = 0.18;
+        ctx.drawImage(ghostCanvasRef.current, 0, 0);
+        ctx.restore();
       }
 
-      const cutoutLayer = renderCutoutLayerCanvas(originalImageData, maskToRender, refine);
-      ctx.drawImage(cutoutLayer, 0, 0);
+      // Use fast 1080px preview scaling for interactive display on >1080p photos; full-res export stays untouched
+      const preview = downsampleForPreview(originalImageData, maskToRender, 1080);
+      const cutoutLayer = renderCutoutLayerCanvas(preview.imageData, preview.alphaMask, refine);
+      ctx.drawImage(cutoutLayer, 0, 0, width, height);
     },
     [width, height, background.tab, brushMode, originalImageData, refine]
   );
+
+  // Schedule display recomposition via requestAnimationFrame to throttle rapid slider/brush updates
+  const scheduleComposite = useCallback(
+    (maskToRender: Uint8ClampedArray) => {
+      if (rafCompositeRef.current !== null) {
+        cancelAnimationFrame(rafCompositeRef.current);
+      }
+      rafCompositeRef.current = requestAnimationFrame(() => {
+        rafCompositeRef.current = null;
+        compositeDisplay(maskToRender);
+      });
+    },
+    [compositeDisplay]
+  );
+
+  useEffect(() => {
+    return () => {
+      if (rafCompositeRef.current !== null) {
+        cancelAnimationFrame(rafCompositeRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
     void renderBackgroundLayer().then(() => {
       if (!cancelled) {
-        compositeDisplay(alphaMask);
+        scheduleComposite(alphaMask);
       }
     });
     return () => {
       cancelled = true;
     };
-  }, [renderBackgroundLayer, compositeDisplay, alphaMask]);
+  }, [renderBackgroundLayer, scheduleComposite, alphaMask]);
 
   const getCanvasCoordinates = (clientX: number, clientY: number) => {
     const canvas = displayCanvasRef.current;
@@ -114,6 +142,25 @@ export const BrushCanvasEditor: React.FC<BrushCanvasEditorProps> = ({
     const x = ((clientX - rect.left) / Math.max(1, rect.width)) * width;
     const y = ((clientY - rect.top) / Math.max(1, rect.height)) * height;
     return { x, y };
+  };
+
+  // Update brush ring cursor directly on DOM without triggering React state re-renders
+  const updateCursorRing = (clientX: number, clientY: number, visible: boolean) => {
+    const ring = cursorRingRef.current;
+    const canvas = displayCanvasRef.current;
+    if (!ring || !canvas) return;
+    if (!visible || brushMode === 'none') {
+      ring.style.display = 'none';
+      return;
+    }
+    const rect = canvas.getBoundingClientRect();
+    const scale = rect.width / Math.max(1, width);
+    const diameter = Math.max(6, brushSize * scale);
+    ring.style.display = 'block';
+    ring.style.left = `${clientX - rect.left}px`;
+    ring.style.top = `${clientY - rect.top}px`;
+    ring.style.width = `${diameter}px`;
+    ring.style.height = `${diameter}px`;
   };
 
   const paintBrushCircle = (
@@ -161,7 +208,10 @@ export const BrushCanvasEditor: React.FC<BrushCanvasEditorProps> = ({
     const step = Math.max(1, radius * 0.25);
     const steps = Math.max(1, Math.ceil(dist / step));
 
-    const nextMask = new Uint8ClampedArray(workingMaskRef.current);
+    const nextMask =
+      workingMaskRef.current === alphaMask
+        ? new Uint8ClampedArray(workingMaskRef.current)
+        : workingMaskRef.current;
     for (let s = 0; s <= steps; s++) {
       const t = s / steps;
       const px = from.x + (to.x - from.x) * t;
@@ -169,7 +219,7 @@ export const BrushCanvasEditor: React.FC<BrushCanvasEditorProps> = ({
       paintBrushCircle(nextMask, px, py, brushMode, radius);
     }
     workingMaskRef.current = nextMask;
-    compositeDisplay(nextMask);
+    scheduleComposite(nextMask);
   };
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
@@ -183,15 +233,7 @@ export const BrushCanvasEditor: React.FC<BrushCanvasEditorProps> = ({
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    const canvas = displayCanvasRef.current;
-    if (canvas) {
-      const rect = canvas.getBoundingClientRect();
-      setCursorInfo({
-        x: e.clientX - rect.left,
-        y: e.clientY - rect.top,
-        visible: brushMode !== 'none',
-      });
-    }
+    updateCursorRing(e.clientX, e.clientY, brushMode !== 'none');
 
     if (!isDrawingRef.current || brushMode === 'none') return;
     const pt = getCanvasCoordinates(e.clientX, e.clientY);
@@ -205,15 +247,6 @@ export const BrushCanvasEditor: React.FC<BrushCanvasEditorProps> = ({
     lastPosRef.current = null;
     onMaskChange(new Uint8ClampedArray(workingMaskRef.current));
   };
-
-  // Calculate visual diameter of brush cursor scaled to displayed canvas CSS size
-  const displayedCursorDiameter = (() => {
-    const canvas = displayCanvasRef.current;
-    if (!canvas) return brushSize * zoom;
-    const rect = canvas.getBoundingClientRect();
-    const scale = rect.width / Math.max(1, width);
-    return Math.max(6, brushSize * scale);
-  })();
 
   return (
     <div className="relative flex min-h-[380px] max-h-[560px] w-full items-center justify-center overflow-auto p-4 sm:p-6">
@@ -233,30 +266,27 @@ export const BrushCanvasEditor: React.FC<BrushCanvasEditorProps> = ({
           onPointerUp={finishStroke}
           onPointerCancel={finishStroke}
           onPointerLeave={() => {
-            setCursorInfo((prev) => ({ ...prev, visible: false }));
+            if (cursorRingRef.current) {
+              cursorRingRef.current.style.display = 'none';
+            }
           }}
           className={`block h-auto w-full touch-none select-none ${
             brushMode === 'none' ? 'cursor-default' : 'cursor-none'
           }`}
         />
 
-        {/* Live Brush Ring */}
-        {cursorInfo.visible && brushMode !== 'none' && (
-          <div
-            className={`pointer-events-none absolute -translate-x-1/2 -translate-y-1/2 rounded-full border-2 shadow-xs ${
-              brushMode === 'erase'
-                ? 'border-rose-500 bg-rose-500/15'
-                : 'border-emerald-500 bg-emerald-500/15'
-            }`}
-            style={{
-              left: cursorInfo.x,
-              top: cursorInfo.y,
-              width: displayedCursorDiameter,
-              height: displayedCursorDiameter,
-            }}
-          />
-        )}
+        {/* Live Brush Ring positioned via direct DOM ref (0 React re-renders on hover/paint) */}
+        <div
+          ref={cursorRingRef}
+          style={{ display: 'none' }}
+          className={`pointer-events-none absolute -translate-x-1/2 -translate-y-1/2 rounded-full border-2 shadow-xs ${
+            brushMode === 'erase'
+              ? 'border-rose-500 bg-rose-500/15'
+              : 'border-emerald-500 bg-emerald-500/15'
+          }`}
+        />
       </div>
     </div>
   );
-};
+});
+BrushCanvasEditor.displayName = 'BrushCanvasEditor';

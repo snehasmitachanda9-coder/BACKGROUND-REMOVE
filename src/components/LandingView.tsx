@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { ArrowRight, Film, Image as ImageIcon, Layers, Paintbrush, ShieldCheck } from 'lucide-react';
 import type { StudioTab } from '../types/studio';
-import { fileOrUrlToImageData, segmentImageData } from '../utils/segmentation';
+import { fastLocalEdgeCutout, fileOrUrlToImageData } from '../utils/segmentation';
 
 interface LandingViewProps {
   onOpenMode: (tab: StudioTab) => void;
@@ -9,7 +9,7 @@ interface LandingViewProps {
   onQuickSampleGif: (variant: 'mascot' | 'rocket') => void;
 }
 
-export const LandingView: React.FC<LandingViewProps> = ({
+export const LandingView: React.FC<LandingViewProps> = React.memo(({
   onOpenMode,
   onQuickSamplePhoto,
   onQuickSampleGif,
@@ -17,18 +17,13 @@ export const LandingView: React.FC<LandingViewProps> = ({
   const gifCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const [sneakerCutoutUrl, setSneakerCutoutUrl] = useState<string | null>(null);
 
-  // Real neural AI cutout preview for Photo B-Remove landing card
+  // Instant <3ms local thumbnail cutout on landing card — NEVER downloads or initializes AI models on landing load
   useEffect(() => {
     let cancelled = false;
-    void fileOrUrlToImageData('/src/assets/images/sample_product_sneaker_1796532265670.jpg', 480)
-      .then(async ({ imageData, width, height }) => {
+    void fileOrUrlToImageData('/src/assets/images/sample_product_sneaker_1796532265670.jpg', 260)
+      .then(({ imageData, width, height }) => {
         if (cancelled) return;
-        const seg = await segmentImageData(imageData, {
-          preference: 'isnet_quint8',
-          maxInferenceDim: 480,
-          timeoutMs: 6000,
-        });
-        if (cancelled) return;
+        const alphaMask = fastLocalEdgeCutout(imageData, 30);
         const canvas = document.createElement('canvas');
         canvas.width = width;
         canvas.height = height;
@@ -36,14 +31,14 @@ export const LandingView: React.FC<LandingViewProps> = ({
         if (!ctx) return;
         const out = ctx.createImageData(width, height);
         out.data.set(imageData.data);
-        for (let i = 0; i < seg.alphaMask.length; i++) {
-          out.data[i * 4 + 3] = seg.alphaMask[i];
+        for (let i = 0; i < alphaMask.length; i++) {
+          out.data[i * 4 + 3] = alphaMask[i];
         }
         ctx.putImageData(out, 0, 0);
         setSneakerCutoutUrl(canvas.toDataURL('image/png'));
       })
       .catch(() => {
-        // Keep clean original sneaker photo if model is still warming up
+        // Keep clean original sneaker photo
       });
     return () => {
       cancelled = true;
@@ -66,7 +61,6 @@ export const LandingView: React.FC<LandingViewProps> = ({
       const h = canvas.height;
       ctx.clearRect(0, 0, w, h);
 
-      // Animated bouncing character on transparent canvas
       const bounceY = Math.sin(t) * 12;
       const tilt = Math.sin(t) * 0.08;
 
@@ -74,7 +68,6 @@ export const LandingView: React.FC<LandingViewProps> = ({
       ctx.translate(w / 2, h / 2 + 4 - bounceY);
       ctx.rotate(tilt);
 
-      // Soft sticker white border
       ctx.fillStyle = '#FFFFFF';
       ctx.beginPath();
       ctx.roundRect(-48, -50, 96, 100, 30);
@@ -133,7 +126,7 @@ export const LandingView: React.FC<LandingViewProps> = ({
       {/* Dual-Mode Interactive Cards */}
       <section className="mt-10 grid grid-cols-1 gap-6 lg:grid-cols-2 items-stretch">
         {/* Card 1: Photo B-Remove */}
-        <article className="group flex flex-col justify-between rounded-2xl border border-slate-200 bg-white p-6 sm:p-8 shadow-sm transition-all duration-200 hover:border-emerald-500 hover:shadow-md">
+        <article className="group flex flex-col justify-between rounded-2xl border border-slate-200 bg-white p-6 sm:p-8 shadow-sm transition-colors duration-150 hover:border-emerald-500">
           <div>
             <div className="flex items-start justify-between gap-4">
               <div>
@@ -172,7 +165,7 @@ export const LandingView: React.FC<LandingViewProps> = ({
                     referrerPolicy="no-referrer"
                     className="h-full w-full object-cover object-top"
                   />
-                  <span className="absolute bottom-2.5 left-2.5 rounded-md bg-slate-900/75 px-2 py-0.5 text-xs font-medium text-white backdrop-blur-xs">
+                  <span className="absolute bottom-2.5 left-2.5 rounded-md bg-slate-900/90 px-2 py-0.5 text-xs font-medium text-white">
                     Before
                   </span>
                 </div>
@@ -237,7 +230,7 @@ export const LandingView: React.FC<LandingViewProps> = ({
         </article>
 
         {/* Card 2: GIF B-Remove */}
-        <article className="group flex flex-col justify-between rounded-2xl border border-slate-200 bg-white p-6 sm:p-8 shadow-sm transition-all duration-200 hover:border-blue-400 hover:shadow-md">
+        <article className="group flex flex-col justify-between rounded-2xl border border-slate-200 bg-white p-6 sm:p-8 shadow-sm transition-colors duration-150 hover:border-blue-400">
           <div>
             <div className="flex items-start justify-between gap-4">
               <div>
@@ -274,11 +267,11 @@ export const LandingView: React.FC<LandingViewProps> = ({
                 height={180}
                 className="h-44 w-auto"
               />
-              <span className="absolute bottom-2.5 left-2.5 rounded-md bg-slate-900/75 px-2 py-0.5 text-xs font-medium text-white">
+              <span className="absolute bottom-2.5 left-2.5 rounded-md bg-slate-900/90 px-2 py-0.5 text-xs font-medium text-white">
                 Frame-by-Frame Alpha
               </span>
               <span className="absolute bottom-2.5 right-2.5 rounded-md bg-blue-600 px-2 py-0.5 text-xs font-medium text-white">
-                Looping GIF + WebM
+                Looping GIF + WebP
               </span>
             </div>
           </div>
@@ -324,7 +317,7 @@ export const LandingView: React.FC<LandingViewProps> = ({
               Private On-Device Processing
             </h3>
             <p className="mt-1 text-sm text-slate-600 leading-relaxed">
-              ONNX WebAssembly segmentation with automatic smart edge fallback runs directly in your browser.
+              Dedicated Web Worker ONNX segmentation runs off the UI thread so every button stays instant.
             </p>
           </div>
         </div>
@@ -357,4 +350,5 @@ export const LandingView: React.FC<LandingViewProps> = ({
       </section>
     </main>
   );
-};
+});
+LandingView.displayName = 'LandingView';

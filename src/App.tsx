@@ -1,9 +1,8 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useState } from 'react';
 import { LandingView } from './components/LandingView';
 import { TopNav } from './components/TopNav';
 import { WorkspaceView } from './components/WorkspaceView';
 import type { AppView, StudioTab } from './types/studio';
-import { warmupNeuralModel } from './utils/segmentation';
 
 export default function App() {
   const [view, setView] = useState<AppView>('landing');
@@ -15,46 +14,47 @@ export default function App() {
   } | null>(null);
   const [pendingSampleGif, setPendingSampleGif] = useState<'mascot' | 'rocket' | null>(null);
 
-  // Preload lightweight quantized neural model (isnet_quint8) silently in background
-  useEffect(() => {
-    warmupNeuralModel('isnet_quint8');
-  }, []);
-
-  const handleOpenMode = (tab: StudioTab, sectionHint?: 'brush' | 'backdrops') => {
+  const handleOpenMode = useCallback((tab: StudioTab, sectionHint?: 'brush' | 'backdrops') => {
     setActiveTab(tab);
     setView('workspace');
     if (sectionHint) {
       setFocusSection(sectionHint);
     }
-  };
+  }, []);
 
-  const handleQuickSamplePhoto = (url: string, name: string) => {
+  const handleQuickSamplePhoto = useCallback((url: string, name: string) => {
     setActiveTab('photo');
     setPendingSamplePhoto({ url, name });
     setView('workspace');
-  };
+  }, []);
 
-  const handleQuickSampleGif = (variant: 'mascot' | 'rocket') => {
+  const handleQuickSampleGif = useCallback((variant: 'mascot' | 'rocket') => {
     setActiveTab('gif');
     setPendingSampleGif(variant);
     setView('workspace');
-  };
+  }, []);
 
-  const handlePrimaryTopAction = () => {
-    if (view === 'landing') {
-      setActiveTab('photo');
-      setView('workspace');
-    } else {
-      setView('landing');
-    }
-  };
+  const handlePrimaryTopAction = useCallback(() => {
+    setView((prev) => {
+      if (prev === 'landing') {
+        setActiveTab('photo');
+        return 'workspace';
+      }
+      return 'landing';
+    });
+  }, []);
+
+  const handleNavigateLanding = useCallback(() => setView('landing'), []);
+  const handleClearFocusSection = useCallback(() => setFocusSection(null), []);
+  const handleConsumePendingPhoto = useCallback(() => setPendingSamplePhoto(null), []);
+  const handleConsumePendingGif = useCallback(() => setPendingSampleGif(null), []);
 
   return (
     <div className="min-h-screen flex flex-col bg-slate-50 text-slate-900">
       <TopNav
         view={view}
         activeTab={activeTab}
-        onNavigateLanding={() => setView('landing')}
+        onNavigateLanding={handleNavigateLanding}
         onSelectMode={handleOpenMode}
         onPrimaryAction={handlePrimaryTopAction}
       />
@@ -62,7 +62,7 @@ export default function App() {
       <div className="flex-1">
         {view === 'landing' ? (
           <LandingView
-            onOpenMode={(tab) => handleOpenMode(tab)}
+            onOpenMode={handleOpenMode}
             onQuickSamplePhoto={handleQuickSamplePhoto}
             onQuickSampleGif={handleQuickSampleGif}
           />
@@ -71,11 +71,11 @@ export default function App() {
             activeTab={activeTab}
             onTabChange={setActiveTab}
             focusSection={focusSection}
-            onClearFocusSection={() => setFocusSection(null)}
+            onClearFocusSection={handleClearFocusSection}
             pendingSamplePhoto={pendingSamplePhoto}
-            onConsumePendingPhoto={() => setPendingSamplePhoto(null)}
+            onConsumePendingPhoto={handleConsumePendingPhoto}
             pendingSampleGif={pendingSampleGif}
-            onConsumePendingGif={() => setPendingSampleGif(null)}
+            onConsumePendingGif={handleConsumePendingGif}
           />
         )}
       </div>
@@ -83,7 +83,7 @@ export default function App() {
       <footer className="border-t border-slate-200 bg-white">
         <div className="mx-auto flex max-w-[1440px] flex-col items-center justify-between gap-2 px-4 py-4 text-xs text-slate-500 sm:flex-row sm:px-6 lg:px-8">
           <span>JIT BACKGROUND REMOVE — 100% Client-Side Neural AI Photo & Animated GIF Remover</span>
-          <span>Powered by browser-local ONNX WebAssembly segmentation</span>
+          <span>Powered by dedicated Web Worker ONNX segmentation</span>
         </div>
       </footer>
     </div>

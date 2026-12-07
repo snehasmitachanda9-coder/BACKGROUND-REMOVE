@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Eraser,
   Eye,
@@ -30,7 +30,7 @@ interface RefineControlsPanelProps {
   onApplyMaskToAllFrames?: () => void;
 }
 
-export const RefineControlsPanel: React.FC<RefineControlsPanelProps> = ({
+export const RefineControlsPanel: React.FC<RefineControlsPanelProps> = React.memo(({
   brushMode,
   onBrushModeChange,
   brushSize,
@@ -47,6 +47,56 @@ export const RefineControlsPanel: React.FC<RefineControlsPanelProps> = ({
   isGifMode,
   onApplyMaskToAllFrames,
 }) => {
+  // Local immediate slider values + rAF-throttled parent updates so drags stay 60fps
+  const [localBrushSize, setLocalBrushSize] = useState(brushSize);
+  const [localFeather, setLocalFeather] = useState(refine.feather);
+  const [localOutlineWidth, setLocalOutlineWidth] = useState(refine.outlineWidth);
+
+  const refineRef = useRef(refine);
+  refineRef.current = refine;
+  const brushRafRef = useRef<number | null>(null);
+  const featherRafRef = useRef<number | null>(null);
+  const outlineRafRef = useRef<number | null>(null);
+
+  useEffect(() => setLocalBrushSize(brushSize), [brushSize]);
+  useEffect(() => setLocalFeather(refine.feather), [refine.feather]);
+  useEffect(() => setLocalOutlineWidth(refine.outlineWidth), [refine.outlineWidth]);
+
+  useEffect(() => {
+    return () => {
+      if (brushRafRef.current !== null) cancelAnimationFrame(brushRafRef.current);
+      if (featherRafRef.current !== null) cancelAnimationFrame(featherRafRef.current);
+      if (outlineRafRef.current !== null) cancelAnimationFrame(outlineRafRef.current);
+    };
+  }, []);
+
+  const handleBrushSlider = (val: number) => {
+    setLocalBrushSize(val);
+    if (brushRafRef.current !== null) cancelAnimationFrame(brushRafRef.current);
+    brushRafRef.current = requestAnimationFrame(() => {
+      brushRafRef.current = null;
+      onBrushSizeChange(val);
+    });
+  };
+
+  const handleFeatherSlider = (val: number) => {
+    setLocalFeather(val);
+    if (featherRafRef.current !== null) cancelAnimationFrame(featherRafRef.current);
+    featherRafRef.current = requestAnimationFrame(() => {
+      featherRafRef.current = null;
+      onRefineChange({ ...refineRef.current, feather: val });
+    });
+  };
+
+  const handleOutlineSlider = (val: number) => {
+    setLocalOutlineWidth(val);
+    if (outlineRafRef.current !== null) cancelAnimationFrame(outlineRafRef.current);
+    outlineRafRef.current = requestAnimationFrame(() => {
+      outlineRafRef.current = null;
+      onRefineChange({ ...refineRef.current, outlineWidth: val });
+    });
+  };
+
   return (
     <section
       id="refine-brush-panel"
@@ -55,7 +105,7 @@ export const RefineControlsPanel: React.FC<RefineControlsPanelProps> = ({
     >
       <div className="flex items-center justify-between gap-2">
         <h2 className="font-display text-base font-bold text-slate-900">
-          Magic Brush & Edge Refine
+          Magic Brush &amp; Edge Refine
         </h2>
         <div className="flex items-center gap-1">
           <button
@@ -133,15 +183,15 @@ export const RefineControlsPanel: React.FC<RefineControlsPanelProps> = ({
         <div>
           <div className="flex items-center justify-between text-xs">
             <span className="font-medium text-slate-700">Brush Size</span>
-            <span className="font-mono-tabular font-semibold text-slate-900">{brushSize} px</span>
+            <span className="font-mono-tabular font-semibold text-slate-900">{localBrushSize} px</span>
           </div>
           <input
             type="range"
             min={4}
             max={96}
             step={2}
-            value={brushSize}
-            onChange={(e) => onBrushSizeChange(parseInt(e.target.value, 10))}
+            value={localBrushSize}
+            onChange={(e) => handleBrushSlider(parseInt(e.target.value, 10))}
             className="mt-1.5 w-full accent-blue-600"
           />
         </div>
@@ -150,7 +200,7 @@ export const RefineControlsPanel: React.FC<RefineControlsPanelProps> = ({
           <div className="flex items-center justify-between text-xs">
             <span className="font-medium text-slate-700">Edge Feather / Smoothness</span>
             <span className="font-mono-tabular font-semibold text-slate-900">
-              {refine.feather === 0 ? 'Sharp' : `${refine.feather} px Gaussian`}
+              {localFeather === 0 ? 'Sharp' : `${localFeather} px Gaussian`}
             </span>
           </div>
           <input
@@ -158,10 +208,8 @@ export const RefineControlsPanel: React.FC<RefineControlsPanelProps> = ({
             min={0}
             max={12}
             step={1}
-            value={refine.feather}
-            onChange={(e) =>
-              onRefineChange({ ...refine, feather: parseInt(e.target.value, 10) })
-            }
+            value={localFeather}
+            onChange={(e) => handleFeatherSlider(parseInt(e.target.value, 10))}
             className="mt-1.5 w-full accent-blue-600"
           />
         </div>
@@ -270,20 +318,15 @@ export const RefineControlsPanel: React.FC<RefineControlsPanelProps> = ({
             <div className="flex-1">
               <div className="flex items-center justify-between text-[11px] text-slate-600">
                 <span>Thickness</span>
-                <span className="font-mono-tabular font-medium">{refine.outlineWidth}px</span>
+                <span className="font-mono-tabular font-medium">{localOutlineWidth}px</span>
               </div>
               <input
                 type="range"
                 min={2}
                 max={18}
                 step={1}
-                value={refine.outlineWidth}
-                onChange={(e) =>
-                  onRefineChange({
-                    ...refine,
-                    outlineWidth: parseInt(e.target.value, 10),
-                  })
-                }
+                value={localOutlineWidth}
+                onChange={(e) => handleOutlineSlider(parseInt(e.target.value, 10))}
                 className="mt-1 w-full accent-blue-600"
               />
             </div>
@@ -323,4 +366,5 @@ export const RefineControlsPanel: React.FC<RefineControlsPanelProps> = ({
       </div>
     </section>
   );
-};
+});
+RefineControlsPanel.displayName = 'RefineControlsPanel';

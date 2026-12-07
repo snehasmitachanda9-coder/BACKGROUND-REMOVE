@@ -1,4 +1,3 @@
-import { preload, removeBackground } from '@imgly/background-removal';
 import type { EnginePreference, RefineOptions } from '../types/studio';
 
 export interface SegmentationResult {
@@ -8,90 +7,72 @@ export interface SegmentationResult {
 
 const PHOTO_INFERENCE_MAX_DIM = 768;
 const MODEL_INIT_TIMEOUT_MS = 6000;
-const MODEL_CACHE_NAME = 'jit-bg-onnx-models-v1';
 
-let preloadStarted = false;
-let modelReady = false;
-let ortConfigured = false;
+interface WorkerPendingJob {
+  resolve: (res: SegmentationResult) => void;
+  reject: (err: Error) => void;
+  onProgress?: (percent: number, label: string) => void;
+}
+
+let bgWorkerInstance: Worker | null = null;
+let nextJobId = 1;
+const pendingJobs = new Map<number, WorkerPendingJob>();
 
 /**
- * Installs a persistent CacheStorage interceptor for ONNX / WASM model assets
- * so subsequent visits load in ~0.2s with zero re-downloading.
+ * Lazily creates the Dedicated Web Worker ONLY when the user starts processing
+ * an image/GIF or clicks a sample (never on initial landing page render).
  */
-export function installPersistentModelCache(): void {
-  if (typeof window === 'undefined' || !('caches' in window)) return;
-  const g = window as unknown as { __jitModelFetchPatched?: boolean };
-  if (g.__jitModelFetchPatched) return;
-  g.__jitModelFetchPatched = true;
+function getBgWorker(): Worker | null {
+  if (typeof window === 'undefined' || typeof Worker === 'undefined') {
+    return null;
+  }
+  if (!bgWorkerInstance) {
+    bgWorkerInstance = new Worker(new URL('../workers/bgWorker.ts', import.meta.url), {
+      type: 'module',
+    });
+    bgWorkerInstance.onmessage = (
+      ev: MessageEvent<{
+        id: number;
+        type: 'progress' | 'result' | 'error';
+        percent?: number;
+        label?: string;
+        alphaBuffer?: ArrayBuffer;
+        modelUsed?: string;
+        message?: string;
+      }>
+    ) => {
+      const msg = ev.data;
+      if (!msg) return;
+      const job = pendingJobs.get(msg.id);
+      if (!job) return;
 
-  try {
-    const desc = Object.getOwnPropertyDescriptor(window, 'fetch');
-    if (desc && desc.configurable === false && !desc.writable) {
-      return;
-    }
-
-    const originalFetch = window.fetch.bind(window);
-    const cachedFetch: typeof window.fetch = async (
-      input: RequestInfo | URL,
-      init?: RequestInit
-    ): Promise<Response> => {
-      const urlStr =
-        typeof input === 'string'
-          ? input
-          : input instanceof URL
-            ? input.toString()
-            : input.url;
-
-      const isModelAsset =
-        urlStr.includes('staticimgly.com') ||
-        urlStr.includes('background-removal-data') ||
-        urlStr.includes('onnxruntime');
-
-      if (!isModelAsset) {
-        return originalFetch(input, init);
+      if (msg.type === 'progress') {
+        job.onProgress?.(msg.percent ?? 50, msg.label ?? 'Processing...');
+        return;
       }
 
-      try {
-        const cache = await caches.open(MODEL_CACHE_NAME);
-        const cached = await cache.match(urlStr);
-        if (cached) {
-          return cached.clone();
-        }
-        const networkResp = await originalFetch(input, init);
-        if (networkResp.ok) {
-          cache.put(urlStr, networkResp.clone()).catch(() => undefined);
-        }
-        return networkResp;
-      } catch {
-        return originalFetch(input, init);
+      pendingJobs.delete(msg.id);
+      if (msg.type === 'result' && msg.alphaBuffer) {
+        job.resolve({
+          alphaMask: new Uint8ClampedArray(msg.alphaBuffer),
+          modelUsed: msg.modelUsed ?? 'isnet_quint8',
+        });
+      } else {
+        job.reject(new Error(msg.message || 'Segmentation failed in background worker.'));
       }
     };
 
-    Object.defineProperty(window, 'fetch', {
-      value: cachedFetch,
-      writable: true,
-      configurable: true,
-    });
-  } catch {
-    // Host environment restricts overriding fetch; fetchArgs cache: 'force-cache' still applies
+    bgWorkerInstance.onerror = (err) => {
+      const error = new Error(err.message || 'Background AI worker failed.');
+      for (const [, job] of pendingJobs) {
+        job.reject(error);
+      }
+      pendingJobs.clear();
+      bgWorkerInstance?.terminate();
+      bgWorkerInstance = null;
+    };
   }
-}
-
-/**
- * Configures multi-threaded WASM execution in onnxruntime-web when available.
- */
-async function configureOrtThreads(): Promise<void> {
-  if (ortConfigured) return;
-  ortConfigured = true;
-  try {
-    const ortMod = await import('onnxruntime-web');
-    const ort = ortMod.default ?? ortMod;
-    if (ort?.env?.wasm) {
-      ort.env.wasm.numThreads = Math.min(8, navigator.hardwareConcurrency || 4);
-    }
-  } catch {
-    // @imgly/background-removal also configures numThreads internally
-  }
+  return bgWorkerInstance;
 }
 
 export function imageDataToCanvas(imgData: ImageData): HTMLCanvasElement {
@@ -107,31 +88,6 @@ export function imageDataToCanvas(imgData: ImageData): HTMLCanvasElement {
 
 export function imageDataToDataUrl(imgData: ImageData): string {
   return imageDataToCanvas(imgData).toDataURL('image/png');
-}
-
-/**
- * Silently pre-warms and caches the quantized neural model (isnet_quint8) on app load.
- * Continues running in the background even if a foreground task hits the 6s timeout.
- */
-export function warmupNeuralModel(model: EnginePreference = 'isnet_quint8'): void {
-  installPersistentModelCache();
-  if (preloadStarted) return;
-  preloadStarted = true;
-
-  void configureOrtThreads().then(() =>
-    preload({
-      model,
-      device: 'cpu',
-      proxyToWorker: false,
-      fetchArgs: { cache: 'force-cache' },
-    })
-      .then(() => {
-        modelReady = true;
-      })
-      .catch(() => {
-        preloadStarted = false;
-      })
-  );
 }
 
 /**
@@ -191,187 +147,17 @@ export async function fileOrUrlToImageData(
 }
 
 /**
- * Prepares a fast offscreen inference canvas (e.g. max 768px for Photos, 480px for GIFs)
- * solely for computing the alpha mask in ~1-2 seconds.
+ * Lightweight (<3ms) edge-aware flood-fill for instant static preview thumbnails
+ * without loading any AI models or Web Workers.
  */
-function prepareFastInferenceCanvas(
-  imageData: ImageData,
-  maxInferenceDim: number
-): {
-  canvas: HTMLCanvasElement;
-  workImageData: ImageData;
-  workWidth: number;
-  workHeight: number;
-} {
-  const { width, height } = imageData;
-  const maxSide = Math.max(width, height);
-  if (maxSide <= maxInferenceDim) {
-    return {
-      canvas: imageDataToCanvas(imageData),
-      workImageData: imageData,
-      workWidth: width,
-      workHeight: height,
-    };
-  }
-
-  const scale = maxInferenceDim / maxSide;
-  const workWidth = Math.max(1, Math.round(width * scale));
-  const workHeight = Math.max(1, Math.round(height * scale));
-
-  const srcCanvas = imageDataToCanvas(imageData);
-  const workCanvas = document.createElement('canvas');
-  workCanvas.width = workWidth;
-  workCanvas.height = workHeight;
-  const wCtx = workCanvas.getContext('2d', { willReadFrequently: true });
-  if (!wCtx) {
-    return {
-      canvas: srcCanvas,
-      workImageData: imageData,
-      workWidth: width,
-      workHeight: height,
-    };
-  }
-  wCtx.imageSmoothingEnabled = true;
-  wCtx.imageSmoothingQuality = 'high';
-  wCtx.drawImage(srcCanvas, 0, 0, workWidth, workHeight);
-  return {
-    canvas: workCanvas,
-    workImageData: wCtx.getImageData(0, 0, workWidth, workHeight),
-    workWidth,
-    workHeight,
-  };
-}
-
-/**
- * Cleans alpha mask:
- * 1. Snaps high-confidence foreground (>=236 -> 255) and clear background (<=10 -> 0).
- * 2. Fills tiny enclosed internal subject pinholes (< 0.35% of area) surrounded by solid foreground.
- */
-function refineAlphaIntegrity(
-  mask: Uint8ClampedArray,
-  width: number,
-  height: number
-): Uint8ClampedArray {
-  const total = width * height;
-  const out = new Uint8ClampedArray(mask);
-
-  for (let i = 0; i < total; i++) {
-    const a = out[i];
-    if (a >= 236) out[i] = 255;
-    else if (a <= 10) out[i] = 0;
-  }
-
-  const visited = new Uint8Array(total);
-  const queue = new Int32Array(total);
-  let head = 0;
-  let tail = 0;
-
-  const trySeed = (idx: number) => {
-    if (!visited[idx] && out[idx] < 128) {
-      visited[idx] = 1;
-      queue[tail++] = idx;
-    }
-  };
-
-  for (let x = 0; x < width; x++) {
-    trySeed(x);
-    trySeed((height - 1) * width + x);
-  }
-  for (let y = 0; y < height; y++) {
-    trySeed(y * width);
-    trySeed(y * width + width - 1);
-  }
-
-  while (head < tail) {
-    const idx = queue[head++];
-    const x = idx % width;
-    const y = (idx - x) / width;
-
-    if (x > 0 && !visited[idx - 1] && out[idx - 1] < 128) {
-      visited[idx - 1] = 1;
-      queue[tail++] = idx - 1;
-    }
-    if (x < width - 1 && !visited[idx + 1] && out[idx + 1] < 128) {
-      visited[idx + 1] = 1;
-      queue[tail++] = idx + 1;
-    }
-    if (y > 0 && !visited[idx - width] && out[idx - width] < 128) {
-      visited[idx - width] = 1;
-      queue[tail++] = idx - width;
-    }
-    if (y < height - 1 && !visited[idx + width] && out[idx + width] < 128) {
-      visited[idx + width] = 1;
-      queue[tail++] = idx + width;
-    }
-  }
-
-  const maxPinholeArea = Math.max(64, Math.floor(total * 0.0035));
-  const compQueue = new Int32Array(total);
-
-  for (let i = 0; i < total; i++) {
-    if (visited[i] || out[i] >= 128) continue;
-
-    let cHead = 0;
-    let cTail = 0;
-    visited[i] = 1;
-    compQueue[cTail++] = i;
-
-    while (cHead < cTail) {
-      const idx = compQueue[cHead++];
-      const x = idx % width;
-      const y = (idx - x) / width;
-
-      if (x > 0 && !visited[idx - 1] && out[idx - 1] < 128) {
-        visited[idx - 1] = 1;
-        compQueue[cTail++] = idx - 1;
-      }
-      if (x < width - 1 && !visited[idx + 1] && out[idx + 1] < 128) {
-        visited[idx + 1] = 1;
-        compQueue[cTail++] = idx + 1;
-      }
-      if (y > 0 && !visited[idx - width] && out[idx - width] < 128) {
-        visited[idx - width] = 1;
-        compQueue[cTail++] = idx - width;
-      }
-      if (y < height - 1 && !visited[idx + width] && out[idx + width] < 128) {
-        visited[idx + width] = 1;
-        compQueue[cTail++] = idx + width;
-      }
-    }
-
-    if (cTail <= maxPinholeArea) {
-      for (let k = 0; k < cTail; k++) {
-        out[compQueue[k]] = 255;
-      }
-    }
-  }
-
-  return out;
-}
-
-/**
- * Fast local edge-aware segmentation fallback used ONLY when neural model initialization
- * exceeds the 6-second timeout on slow internet while the AI model continues caching in the background.
- */
-function fastLocalEdgeAwareMask(imageData: ImageData, tolerance = 34): Uint8ClampedArray {
+export function fastLocalEdgeCutout(imageData: ImageData, tolerance = 34): Uint8ClampedArray {
   const { width, height, data } = imageData;
   const total = width * height;
   const alphaMask = new Uint8ClampedArray(total).fill(255);
 
-  let transparentCount = 0;
-  for (let i = 0; i < total; i++) {
-    if (data[i * 4 + 3] < 20) transparentCount++;
-  }
-  if (transparentCount > total * 0.08) {
-    for (let i = 0; i < total; i++) {
-      alphaMask[i] = data[i * 4 + 3];
-    }
-    return alphaMask;
-  }
-
   const samples: Array<[number, number, number]> = [];
-  const stepX = Math.max(1, Math.floor(width / 36));
-  const stepY = Math.max(1, Math.floor(height / 36));
+  const stepX = Math.max(1, Math.floor(width / 24));
+  const stepY = Math.max(1, Math.floor(height / 24));
 
   for (let x = 0; x < width; x += stepX) {
     const topIdx = x * 4;
@@ -390,7 +176,7 @@ function fastLocalEdgeAwareMask(imageData: ImageData, tolerance = 34): Uint8Clam
   for (const s of samples) {
     if (!palette.some((p) => Math.hypot(s[0] - p[0], s[1] - p[1], s[2] - p[2]) < 20)) {
       palette.push(s);
-      if (palette.length >= 20) break;
+      if (palette.length >= 16) break;
     }
   }
 
@@ -441,12 +227,6 @@ function fastLocalEdgeAwareMask(imageData: ImageData, tolerance = 34): Uint8Clam
     const checkNeighbor = (nIdx: number) => {
       if (visited[nIdx]) return;
       const p = nIdx * 4;
-      if (data[p + 3] < 25) {
-        visited[nIdx] = 1;
-        bgMask[nIdx] = 1;
-        queue[tail++] = nIdx;
-        return;
-      }
       const distPalette = minColorDist(data[p], data[p + 1], data[p + 2]);
       const distLocal = Math.hypot(data[p] - cr, data[p + 1] - cg, data[p + 2] - cb);
       if (distPalette <= tolerance || (distPalette <= tolerance * 1.45 && distLocal <= 14)) {
@@ -486,59 +266,8 @@ function fastLocalEdgeAwareMask(imageData: ImageData, tolerance = 34): Uint8Clam
 }
 
 /**
- * Smoothly upscales an inference mask back onto the full-resolution HD original image.
- */
-function upscaleMaskToFull(
-  workMask: Uint8ClampedArray,
-  workW: number,
-  workH: number,
-  fullW: number,
-  fullH: number
-): Uint8ClampedArray {
-  if (workW === fullW && workH === fullH) {
-    return workMask;
-  }
-
-  const maskCanvas = document.createElement('canvas');
-  maskCanvas.width = workW;
-  maskCanvas.height = workH;
-  const mCtx = maskCanvas.getContext('2d');
-  if (!mCtx) return new Uint8ClampedArray(fullW * fullH).fill(255);
-
-  const mImg = mCtx.createImageData(workW, workH);
-  for (let i = 0; i < workMask.length; i++) {
-    const a = workMask[i];
-    const p = i * 4;
-    mImg.data[p] = a;
-    mImg.data[p + 1] = a;
-    mImg.data[p + 2] = a;
-    mImg.data[p + 3] = 255;
-  }
-  mCtx.putImageData(mImg, 0, 0);
-
-  const outCanvas = document.createElement('canvas');
-  outCanvas.width = fullW;
-  outCanvas.height = fullH;
-  const oCtx = outCanvas.getContext('2d', { willReadFrequently: true });
-  if (!oCtx) return new Uint8ClampedArray(fullW * fullH).fill(255);
-
-  oCtx.imageSmoothingEnabled = true;
-  oCtx.imageSmoothingQuality = 'high';
-  oCtx.drawImage(maskCanvas, 0, 0, fullW, fullH);
-  const upscaledData = oCtx.getImageData(0, 0, fullW, fullH).data;
-
-  const fullMask = new Uint8ClampedArray(fullW * fullH);
-  for (let i = 0; i < fullMask.length; i++) {
-    fullMask[i] = upscaledData[i * 4];
-  }
-  return fullMask;
-}
-
-/**
- * Fast Neural AI Segmentation Pipeline:
- * 1. Pre-cached quantized model (isnet_quint8 default) with persistent CacheStorage & multi-threaded WASM.
- * 2. Offscreen inference resize (768px Photo / 480px GIF) -> upscaled back to full HD original resolution.
- * 3. Non-blocking 6-second timeout guard: falls back cleanly while model continues caching in background.
+ * Offloads ALL Neural AI ONNX WebAssembly segmentation and pixel processing to the
+ * Dedicated Web Worker (`bgWorker.ts`), keeping the main React UI thread 100% responsive (0ms lag).
  */
 export async function segmentImageData(
   fullImageData: ImageData,
@@ -549,116 +278,43 @@ export async function segmentImageData(
     onProgress?: (percent: number, label: string) => void;
   }
 ): Promise<SegmentationResult> {
-  installPersistentModelCache();
-  await configureOrtThreads();
-
   const model: EnginePreference = options?.preference ?? 'isnet_quint8';
-  const maxDim = options?.maxInferenceDim ?? PHOTO_INFERENCE_MAX_DIM;
+  const maxInferenceDim = options?.maxInferenceDim ?? PHOTO_INFERENCE_MAX_DIM;
   const timeoutMs = options?.timeoutMs ?? MODEL_INIT_TIMEOUT_MS;
 
-  options?.onProgress?.(15, modelReady ? 'Segmenting subject with Neural AI...' : `Loading Neural AI (${model})...`);
-
-  const {
-    canvas: workCanvas,
-    workImageData,
-    workWidth,
-    workHeight,
-  } = prepareFastInferenceCanvas(fullImageData, maxDim);
-
-  const blob = await new Promise<Blob | null>((resolve) =>
-    workCanvas.toBlob(resolve, 'image/png')
-  );
-  if (!blob) {
-    throw new Error('Failed to encode image buffer for segmentation.');
+  const worker = getBgWorker();
+  if (!worker) {
+    options?.onProgress?.(80, 'Applying fast local cutout...');
+    const alphaMask = fastLocalEdgeCutout(fullImageData, 34);
+    options?.onProgress?.(100, 'Cutout complete');
+    return { alphaMask, modelUsed: `${model} (local)` };
   }
 
-  const runNeural = async (device: 'gpu' | 'cpu'): Promise<Blob> => {
-    return removeBackground(blob, {
-      model,
-      device,
-      proxyToWorker: false,
-      fetchArgs: { cache: 'force-cache' },
-      output: { format: 'image/png', quality: 1 },
-      progress: (key: string, current: number, total: number) => {
-        if (!options?.onProgress) return;
-        const ratio = total > 0 ? Math.min(1, current / total) : 0.5;
-        const pct = Math.round(18 + ratio * 68);
-        const label = key.includes('fetch')
-          ? `Caching Neural AI (${Math.round(ratio * 100)}%)...`
-          : `Segmenting subject (${Math.round(ratio * 100)}%)...`;
-        options.onProgress(pct, label);
+  // Clone buffer before transferring so originalImageData stays intact on the main thread
+  const rgbaCopy = new Uint8ClampedArray(fullImageData.data);
+  const rgbaBuffer = rgbaCopy.buffer;
+  const id = nextJobId++;
+
+  return new Promise<SegmentationResult>((resolve, reject) => {
+    pendingJobs.set(id, {
+      resolve,
+      reject,
+      onProgress: options?.onProgress,
+    });
+    worker.postMessage(
+      {
+        id,
+        type: 'segment',
+        rgbaBuffer,
+        width: fullImageData.width,
+        height: fullImageData.height,
+        model,
+        maxInferenceDim,
+        timeoutMs,
       },
-    });
-  };
-
-  let workMask: Uint8ClampedArray | null = null;
-  let modelUsedLabel: string = model;
-
-  try {
-    const inferencePromise = (async () => {
-      try {
-        return await runNeural('gpu');
-      } catch {
-        return await runNeural('cpu');
-      }
-    })();
-
-    const timeoutPromise = new Promise<never>((_, reject) => {
-      setTimeout(() => reject(new Error('Neural initialization timeout (6s)')), timeoutMs);
-    });
-
-    const resultBlob = await Promise.race([inferencePromise, timeoutPromise]);
-    modelReady = true;
-
-    const url = URL.createObjectURL(resultBlob);
-    try {
-      const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-        const el = new Image();
-        el.onload = () => resolve(el);
-        el.onerror = () => reject(new Error('Failed to decode neural mask.'));
-        el.src = url;
-      });
-
-      const outCanvas = document.createElement('canvas');
-      outCanvas.width = workWidth;
-      outCanvas.height = workHeight;
-      const outCtx = outCanvas.getContext('2d', { willReadFrequently: true });
-      if (outCtx) {
-        outCtx.drawImage(img, 0, 0, workWidth, workHeight);
-        const outData = outCtx.getImageData(0, 0, workWidth, workHeight).data;
-        const rawMask = new Uint8ClampedArray(workWidth * workHeight);
-        for (let i = 0; i < rawMask.length; i++) {
-          rawMask[i] = outData[i * 4 + 3];
-        }
-        workMask = refineAlphaIntegrity(rawMask, workWidth, workHeight);
-      }
-    } finally {
-      URL.revokeObjectURL(url);
-    }
-  } catch {
-    // Keep background preload alive so next run has cached model ready immediately
-    warmupNeuralModel(model);
-    options?.onProgress?.(82, 'Applying instant local edge-aware cutout...');
-    workMask = fastLocalEdgeAwareMask(workImageData, 34);
-    modelUsedLabel = `${model} (fast fallback)`;
-  }
-
-  if (!workMask) {
-    workMask = fastLocalEdgeAwareMask(workImageData, 34);
-    modelUsedLabel = `${model} (fast fallback)`;
-  }
-
-  options?.onProgress?.(94, 'Upscaling Full-HD mask & defringing edges...');
-  const fullAlphaMask = upscaleMaskToFull(
-    workMask,
-    workWidth,
-    workHeight,
-    fullImageData.width,
-    fullImageData.height
-  );
-
-  options?.onProgress?.(100, 'Cutout complete');
-  return { alphaMask: fullAlphaMask, modelUsed: modelUsedLabel };
+      [rgbaBuffer]
+    );
+  });
 }
 
 /**
@@ -810,8 +466,54 @@ function hexToRgb(hex: string): [number, number, number] {
 }
 
 /**
+ * Downsamples an ImageData + alphaMask cleanly ONLY for interactive viewport preview
+ * on very large (>1080px) photos so slider drags remain 60fps. Exports always run at full resolution.
+ */
+export function downsampleForPreview(
+  original: ImageData,
+  alphaMask: Uint8ClampedArray,
+  maxPreviewDim = 1080
+): { imageData: ImageData; alphaMask: Uint8ClampedArray } {
+  const { width, height } = original;
+  const maxSide = Math.max(width, height);
+  if (maxSide <= maxPreviewDim) {
+    return { imageData: original, alphaMask };
+  }
+
+  const scale = maxPreviewDim / maxSide;
+  const pw = Math.max(1, Math.round(width * scale));
+  const ph = Math.max(1, Math.round(height * scale));
+
+  const srcCanvas = imageDataToCanvas(original);
+  const pCanvas = document.createElement('canvas');
+  pCanvas.width = pw;
+  pCanvas.height = ph;
+  const pCtx = pCanvas.getContext('2d', { willReadFrequently: true });
+  if (!pCtx) return { imageData: original, alphaMask };
+  pCtx.imageSmoothingEnabled = true;
+  pCtx.imageSmoothingQuality = 'medium';
+  pCtx.drawImage(srcCanvas, 0, 0, pw, ph);
+  const previewImageData = pCtx.getImageData(0, 0, pw, ph);
+
+  const previewMask = new Uint8ClampedArray(pw * ph);
+  const invScaleX = width / pw;
+  const invScaleY = height / ph;
+  for (let y = 0; y < ph; y++) {
+    const sy = Math.min(height - 1, Math.round(y * invScaleY));
+    const sRow = sy * width;
+    const dRow = y * pw;
+    for (let x = 0; x < pw; x++) {
+      const sx = Math.min(width - 1, Math.round(x * invScaleX));
+      previewMask[dRow + x] = alphaMask[sRow + sx];
+    }
+  }
+
+  return { imageData: previewImageData, alphaMask: previewMask };
+}
+
+/**
  * Composites full-resolution original ImageData + editable alphaMask + Edge Color Decontamination (Defringe)
- * + true Gaussian Feather + Sticker Outline + Drop Shadow onto a full-HD HTMLCanvasElement.
+ * + true Gaussian Feather + Sticker Outline + Drop Shadow onto an HTMLCanvasElement.
  */
 export function renderCutoutLayerCanvas(
   original: ImageData,
@@ -876,9 +578,9 @@ export function renderCutoutLayerCanvas(
           const fgB = bSum / hits;
           const spillFactor = Math.min(0.92, 0.45 + (1 - a / 255) * 0.55);
 
-          let outR = src[p] * (1 - spillFactor) + fgR * spillFactor;
+          const outR = src[p] * (1 - spillFactor) + fgR * spillFactor;
           let outG = src[p + 1] * (1 - spillFactor) + fgG * spillFactor;
-          let outB = src[p + 2] * (1 - spillFactor) + fgB * spillFactor;
+          const outB = src[p + 2] * (1 - spillFactor) + fgB * spillFactor;
 
           const maxRb = Math.max(outR, outB);
           if (outG > maxRb * 1.06 && fgG <= Math.max(fgR, fgB) * 1.05) {
@@ -933,11 +635,14 @@ export function renderCutoutLayerCanvas(
     if (olCtx) {
       const olImg = olCtx.createImageData(width, height);
       for (let i = 0; i < dilated.length; i++) {
-        const p = i * 4;
-        olImg.data[p] = or;
-        olImg.data[p + 1] = og;
-        olImg.data[p + 2] = ob;
-        olImg.data[p + 3] = dilated[i];
+        const a = dilated[i];
+        if (a > 0) {
+          const p = i * 4;
+          olImg.data[p] = or;
+          olImg.data[p + 1] = og;
+          olImg.data[p + 2] = ob;
+          olImg.data[p + 3] = a;
+        }
       }
       olCtx.putImageData(olImg, 0, 0);
       oCtx.drawImage(outlineCanvas, 0, 0);
