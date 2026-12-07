@@ -1,6 +1,6 @@
 export type AppView = 'landing' | 'workspace';
 export type StudioTab = 'photo' | 'gif';
-export type EnginePreference = 'instant-hd' | 'deep-ai';
+export type EnginePreference = 'isnet_fp16' | 'isnet' | 'isnet_quint8';
 
 export type BackgroundTab = 'transparent' | 'colors' | 'scenes' | 'custom';
 
@@ -18,7 +18,8 @@ export interface BackgroundState {
 }
 
 export interface RefineOptions {
-  feather: number; // 0 to 12
+  feather: number; // 0 to 12 (true Gaussian alpha smoothing)
+  defringe: boolean; // Edge color decontamination
   stickerOutline: boolean;
   outlineColor: string;
   outlineWidth: number; // 2 to 18
@@ -35,7 +36,7 @@ export interface PhotoProject {
   originalImageData: ImageData;
   originalDataUrl: string;
   alphaMask: Uint8ClampedArray;
-  engineUsed: 'ai' | 'instant-hd';
+  modelUsed: EnginePreference;
 }
 
 export interface GifFrameItem {
@@ -51,7 +52,7 @@ export interface GifProject {
   height: number;
   frames: GifFrameItem[];
   originalDataUrl: string;
-  engineUsed: 'ai' | 'instant-hd';
+  modelUsed: EnginePreference;
   wasScaled: boolean;
   originalDimensions: { width: number; height: number };
 }

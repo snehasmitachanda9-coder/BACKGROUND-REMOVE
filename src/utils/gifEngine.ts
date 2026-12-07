@@ -111,7 +111,7 @@ export async function decodeGifFile(buffer: ArrayBuffer): Promise<DecodedGifResu
 }
 
 /**
- * Processes every decoded GIF frame through the fast Dual-Resolution HD Alpha Mask pipeline.
+ * Processes every decoded GIF frame consistently through @imgly/background-removal neural AI segmentation.
  */
 export async function processGifFrames(
   decoded: DecodedGifResult,
@@ -120,14 +120,13 @@ export async function processGifFrames(
     current: number;
     total: number;
     previewDataUrl: string;
-    engine: 'ai' | 'instant-hd';
+    modelUsed: EnginePreference;
+    detailLabel?: string;
   }) => void,
   signal?: AbortSignal
-): Promise<{ frames: GifFrameItem[]; engineUsed: 'ai' | 'instant-hd' }> {
+): Promise<{ frames: GifFrameItem[]; modelUsed: EnginePreference }> {
   const total = decoded.frames.length;
   const processed: GifFrameItem[] = [];
-  let activePref: EnginePreference = preference;
-  let finalEngine: 'ai' | 'instant-hd' = preference === 'deep-ai' ? 'ai' : 'instant-hd';
 
   for (let i = 0; i < total; i++) {
     if (signal?.aborted) {
@@ -136,16 +135,19 @@ export async function processGifFrames(
 
     const frame = decoded.frames[i];
     const seg = await segmentImageData(frame.imageData, {
-      preference: activePref,
-      model: 'isnet_quint8',
-      timeoutMs: 3500,
+      preference,
+      onProgress: (_pct, detailLabel) => {
+        if (i === 0 && detailLabel.includes('Downloading')) {
+          onFrameProgress({
+            current: 1,
+            total,
+            previewDataUrl: '',
+            modelUsed: preference,
+            detailLabel,
+          });
+        }
+      },
     });
-
-    // If Deep AI fell back to Instant HD, keep Instant HD for remaining frames to guarantee speed
-    if (seg.engineUsed === 'instant-hd') {
-      activePref = 'instant-hd';
-    }
-    finalEngine = seg.engineUsed;
 
     const previewData = new ImageData(
       new Uint8ClampedArray(frame.imageData.data),
@@ -160,7 +162,7 @@ export async function processGifFrames(
       current: i + 1,
       total,
       previewDataUrl: imageDataToDataUrl(previewData),
-      engine: finalEngine,
+      modelUsed: seg.modelUsed,
     });
 
     processed.push({
@@ -172,7 +174,7 @@ export async function processGifFrames(
     await new Promise((r) => setTimeout(r, 8));
   }
 
-  return { frames: processed, engineUsed: finalEngine };
+  return { frames: processed, modelUsed: preference };
 }
 
 /**

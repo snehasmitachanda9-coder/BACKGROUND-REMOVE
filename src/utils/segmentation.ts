@@ -1,13 +1,13 @@
-import { removeBackground } from '@imgly/background-removal';
+import { preload, removeBackground } from '@imgly/background-removal';
 import type { EnginePreference, RefineOptions } from '../types/studio';
 
 export interface SegmentationResult {
   alphaMask: Uint8ClampedArray;
-  engineUsed: 'ai' | 'instant-hd';
+  modelUsed: EnginePreference;
 }
 
-const WORKING_MASK_MAX_DIM = 768;
-const AI_TIMEOUT_MS = 3500;
+const NEURAL_INPUT_MAX_DIM = 1536;
+let preloadStarted = false;
 
 export function imageDataToCanvas(imgData: ImageData): HTMLCanvasElement {
   const canvas = document.createElement('canvas');
@@ -25,8 +25,22 @@ export function imageDataToDataUrl(imgData: ImageData): string {
 }
 
 /**
+ * Warms up the @imgly/background-removal neural model (isnet_fp16) in the background.
+ */
+export function warmupNeuralModel(model: EnginePreference = 'isnet_fp16'): void {
+  if (preloadStarted) return;
+  preloadStarted = true;
+  void preload({
+    model,
+    device: 'cpu',
+    proxyToWorker: false,
+  }).catch(() => {
+    preloadStarted = false;
+  });
+}
+
+/**
  * Decodes any photo file or URL at its EXACT original full HD/4K resolution (naturalWidth x naturalHeight).
- * Uses zero-copy ObjectURL for instant preview instead of slow synchronous 4K toDataURL encoding.
  */
 export async function fileOrUrlToImageData(
   source: File | Blob | string,
@@ -70,7 +84,6 @@ export async function fileOrUrlToImageData(
     ctx.drawImage(img, 0, 0, width, height);
     const imageData = ctx.getImageData(0, 0, width, height);
 
-    // Keep persistent URL for Before/After comparison without blocking main thread
     const persistentUrl =
       typeof source === 'string' ? source : URL.createObjectURL(source);
 
@@ -83,26 +96,25 @@ export async function fileOrUrlToImageData(
 }
 
 /**
- * Creates a fast <= 768px working ImageData buffer for 1-2 second segmentation.
+ * Prepares a high-detail working buffer (up to 1536px) for neural ISNet inference
+ * so 4K/8K photos don't stall on PNG serialization while preserving full 1024px+ neural fidelity.
  */
-function downscaleForWorkingMask(imageData: ImageData): {
-  workImageData: ImageData;
+function prepareNeuralInputCanvas(imageData: ImageData): {
+  canvas: HTMLCanvasElement;
   workWidth: number;
   workHeight: number;
-  wasDownscaled: boolean;
 } {
   const { width, height } = imageData;
   const maxSide = Math.max(width, height);
-  if (maxSide <= WORKING_MASK_MAX_DIM) {
+  if (maxSide <= NEURAL_INPUT_MAX_DIM) {
     return {
-      workImageData: imageData,
+      canvas: imageDataToCanvas(imageData),
       workWidth: width,
       workHeight: height,
-      wasDownscaled: false,
     };
   }
 
-  const scale = WORKING_MASK_MAX_DIM / maxSide;
+  const scale = NEURAL_INPUT_MAX_DIM / maxSide;
   const workWidth = Math.max(1, Math.round(width * scale));
   const workHeight = Math.max(1, Math.round(height * scale));
 
@@ -110,208 +122,55 @@ function downscaleForWorkingMask(imageData: ImageData): {
   const workCanvas = document.createElement('canvas');
   workCanvas.width = workWidth;
   workCanvas.height = workHeight;
-  const wCtx = workCanvas.getContext('2d', { willReadFrequently: true });
-  if (!wCtx) {
-    return {
-      workImageData: imageData,
-      workWidth: width,
-      workHeight: height,
-      wasDownscaled: false,
-    };
+  const wCtx = workCanvas.getContext('2d');
+  if (wCtx) {
+    wCtx.imageSmoothingEnabled = true;
+    wCtx.imageSmoothingQuality = 'high';
+    wCtx.drawImage(srcCanvas, 0, 0, workWidth, workHeight);
   }
-  wCtx.imageSmoothingEnabled = true;
-  wCtx.imageSmoothingQuality = 'high';
-  wCtx.drawImage(srcCanvas, 0, 0, workWidth, workHeight);
-  return {
-    workImageData: wCtx.getImageData(0, 0, workWidth, workHeight),
-    workWidth,
-    workHeight,
-    wasDownscaled: true,
-  };
+  return { canvas: workCanvas, workWidth, workHeight };
 }
 
 /**
- * Upscales a working alpha mask to exact full HD/4K dimensions with high-quality bilinear/bicubic
- * smoothing and 1.5px sub-pixel anti-aliased edge refinement.
+ * Cleans neural alpha mask:
+ * 1. Snaps ultra-high confidence foreground (>=236 -> 255) and clear background (<=10 -> 0).
+ * 2. Fills tiny enclosed internal subject pinholes (< 0.35% of area) surrounded by solid foreground,
+ *    keeping real background cutouts (arms, handles, arches) completely transparent.
  */
-function upscaleAndRefineMask(
-  workMask: Uint8ClampedArray,
-  workW: number,
-  workH: number,
-  fullW: number,
-  fullH: number
+function refineNeuralAlphaIntegrity(
+  mask: Uint8ClampedArray,
+  width: number,
+  height: number
 ): Uint8ClampedArray {
-  let fullMask: Uint8ClampedArray;
-
-  if (workW === fullW && workH === fullH) {
-    fullMask = new Uint8ClampedArray(workMask);
-  } else {
-    const maskCanvas = document.createElement('canvas');
-    maskCanvas.width = workW;
-    maskCanvas.height = workH;
-    const mCtx = maskCanvas.getContext('2d');
-    if (!mCtx) return new Uint8ClampedArray(fullW * fullH).fill(255);
-
-    const mImg = mCtx.createImageData(workW, workH);
-    for (let i = 0; i < workMask.length; i++) {
-      const a = workMask[i];
-      const p = i * 4;
-      mImg.data[p] = a;
-      mImg.data[p + 1] = a;
-      mImg.data[p + 2] = a;
-      mImg.data[p + 3] = 255;
-    }
-    mCtx.putImageData(mImg, 0, 0);
-
-    const outCanvas = document.createElement('canvas');
-    outCanvas.width = fullW;
-    outCanvas.height = fullH;
-    const oCtx = outCanvas.getContext('2d', { willReadFrequently: true });
-    if (!oCtx) return new Uint8ClampedArray(fullW * fullH).fill(255);
-
-    oCtx.imageSmoothingEnabled = true;
-    oCtx.imageSmoothingQuality = 'high';
-    oCtx.drawImage(maskCanvas, 0, 0, fullW, fullH);
-    const upscaledData = oCtx.getImageData(0, 0, fullW, fullH).data;
-
-    fullMask = new Uint8ClampedArray(fullW * fullH);
-    for (let i = 0; i < fullMask.length; i++) {
-      fullMask[i] = upscaledData[i * 4];
-    }
-  }
-
-  // Sub-pixel 1.5px anti-aliased edge smoothing ONLY on boundary pixels (leaves solid 0/255 untouched)
-  const refined = new Uint8ClampedArray(fullMask);
-  for (let y = 1; y < fullH - 1; y++) {
-    const row = y * fullW;
-    for (let x = 1; x < fullW - 1; x++) {
-      const idx = row + x;
-      const c = fullMask[idx];
-      if (c > 8 && c < 248) {
-        const avg =
-          (c * 4 +
-            fullMask[idx - 1] * 2 +
-            fullMask[idx + 1] * 2 +
-            fullMask[idx - fullW] * 2 +
-            fullMask[idx + fullW] * 2 +
-            fullMask[idx - fullW - 1] +
-            fullMask[idx - fullW + 1] +
-            fullMask[idx + fullW - 1] +
-            fullMask[idx + fullW + 1]) /
-          16;
-        // S-curve contrast boost keeps edges crisp without haze
-        const norm = avg / 255;
-        const crisp = norm <= 0.12 ? 0 : norm >= 0.88 ? 255 : Math.round(avg);
-        refined[idx] = crisp;
-      }
-    }
-  }
-
-  return refined;
-}
-
-/**
- * Instant Smart Cutout Engine:
- * Multi-cluster border palette + gradient-aware BFS flood fill + enclosed hole detection + soft AA ramp.
- * Executes in ~20-80ms on <= 768px working buffer with zero network dependencies.
- */
-export function smartEdgeRemoveBackground(
-  imageData: ImageData,
-  tolerance = 36
-): Uint8ClampedArray {
-  const { width, height, data } = imageData;
   const total = width * height;
-  const alphaMask = new Uint8ClampedArray(total);
-  alphaMask.fill(255);
+  const out = new Uint8ClampedArray(mask);
 
-  // Respect existing alpha if source already has clean transparency
-  let transparentCount = 0;
   for (let i = 0; i < total; i++) {
-    if (data[i * 4 + 3] < 20) transparentCount++;
-  }
-  if (transparentCount > total * 0.08) {
-    for (let i = 0; i < total; i++) {
-      alphaMask[i] = data[i * 4 + 3];
-    }
-    return alphaMask;
+    const a = out[i];
+    if (a >= 236) out[i] = 255;
+    else if (a <= 10) out[i] = 0;
   }
 
-  // Sample border ring pixels to build a multi-cluster background palette
-  const samples: Array<[number, number, number]> = [];
-  const stepX = Math.max(1, Math.floor(width / 40));
-  const stepY = Math.max(1, Math.floor(height / 40));
-
-  for (let x = 0; x < width; x += stepX) {
-    const topIdx = x * 4;
-    const botIdx = ((height - 1) * width + x) * 4;
-    samples.push([data[topIdx], data[topIdx + 1], data[topIdx + 2]]);
-    samples.push([data[botIdx], data[botIdx + 1], data[botIdx + 2]]);
-  }
-  for (let y = 0; y < height; y += stepY) {
-    const leftIdx = y * width * 4;
-    const rightIdx = (y * width + width - 1) * 4;
-    samples.push([data[leftIdx], data[leftIdx + 1], data[leftIdx + 2]]);
-    samples.push([data[rightIdx], data[rightIdx + 1], data[rightIdx + 2]]);
-  }
-
-  const palette: Array<[number, number, number]> = [];
-  for (const s of samples) {
-    let found = false;
-    for (const p of palette) {
-      const dist = Math.hypot(s[0] - p[0], s[1] - p[1], s[2] - p[2]);
-      if (dist < 20) {
-        found = true;
-        break;
-      }
-    }
-    if (!found && palette.length < 24) {
-      palette.push(s);
-    }
-  }
-
-  const minColorDist = (r: number, g: number, b: number): number => {
-    let best = 999;
-    for (let i = 0; i < palette.length; i++) {
-      const p = palette[i];
-      const dr = r - p[0];
-      const dg = g - p[1];
-      const db = b - p[2];
-      const d = Math.sqrt(dr * dr + dg * dg + db * db);
-      if (d < best) best = d;
-    }
-    return best;
-  };
-
-  // BFS Flood fill from all 4 outer borders
+  // Mark exterior transparent regions reachable from borders
   const visited = new Uint8Array(total);
-  const bgMask = new Uint8Array(total);
   const queue = new Int32Array(total);
   let head = 0;
   let tail = 0;
 
-  const tryEnqueue = (idx: number) => {
-    if (visited[idx]) return;
-    visited[idx] = 1;
-    const p = idx * 4;
-    if (data[p + 3] < 25) {
-      bgMask[idx] = 1;
-      queue[tail++] = idx;
-      return;
-    }
-    const d = minColorDist(data[p], data[p + 1], data[p + 2]);
-    if (d <= tolerance) {
-      bgMask[idx] = 1;
+  const trySeed = (idx: number) => {
+    if (!visited[idx] && out[idx] < 128) {
+      visited[idx] = 1;
       queue[tail++] = idx;
     }
   };
 
   for (let x = 0; x < width; x++) {
-    tryEnqueue(x);
-    tryEnqueue((height - 1) * width + x);
+    trySeed(x);
+    trySeed((height - 1) * width + x);
   }
   for (let y = 0; y < height; y++) {
-    tryEnqueue(y * width);
-    tryEnqueue(y * width + width - 1);
+    trySeed(y * width);
+    trySeed(y * width + width - 1);
   }
 
   while (head < tail) {
@@ -319,209 +178,296 @@ export function smartEdgeRemoveBackground(
     const x = idx % width;
     const y = (idx - x) / width;
 
-    const pCur = idx * 4;
-    const cr = data[pCur];
-    const cg = data[pCur + 1];
-    const cb = data[pCur + 2];
-
-    const checkNeighbor = (nIdx: number) => {
-      if (visited[nIdx]) return;
-      const p = nIdx * 4;
-      if (data[p + 3] < 25) {
-        visited[nIdx] = 1;
-        bgMask[nIdx] = 1;
-        queue[tail++] = nIdx;
-        return;
-      }
-      const r = data[p];
-      const g = data[p + 1];
-      const b = data[p + 2];
-      const distPalette = minColorDist(r, g, b);
-      const distLocal = Math.hypot(r - cr, g - cg, b - cb);
-      if (distPalette <= tolerance || (distPalette <= tolerance * 1.5 && distLocal <= 15)) {
-        visited[nIdx] = 1;
-        bgMask[nIdx] = 1;
-        queue[tail++] = nIdx;
-      }
-    };
-
-    if (x > 0) checkNeighbor(idx - 1);
-    if (x < width - 1) checkNeighbor(idx + 1);
-    if (y > 0) checkNeighbor(idx - width);
-    if (y < height - 1) checkNeighbor(idx + width);
+    if (x > 0 && !visited[idx - 1] && out[idx - 1] < 128) {
+      visited[idx - 1] = 1;
+      queue[tail++] = idx - 1;
+    }
+    if (x < width - 1 && !visited[idx + 1] && out[idx + 1] < 128) {
+      visited[idx + 1] = 1;
+      queue[tail++] = idx + 1;
+    }
+    if (y > 0 && !visited[idx - width] && out[idx - width] < 128) {
+      visited[idx - width] = 1;
+      queue[tail++] = idx - width;
+    }
+    if (y < height - 1 && !visited[idx + width] && out[idx + width] < 128) {
+      visited[idx + width] = 1;
+      queue[tail++] = idx + width;
+    }
   }
 
-  // Smooth alpha ramp at boundary pixels
-  for (let i = 0; i < total; i++) {
-    if (bgMask[i]) {
-      alphaMask[i] = 0;
-    } else {
-      const x = i % width;
-      const y = (i - x) / width;
-      let bgNeighbors = 0;
-      if (x > 0 && bgMask[i - 1]) bgNeighbors++;
-      if (x < width - 1 && bgMask[i + 1]) bgNeighbors++;
-      if (y > 0 && bgMask[i - width]) bgNeighbors++;
-      if (y < height - 1 && bgMask[i + width]) bgNeighbors++;
+  // Inspect remaining unvisited low-alpha components (enclosed inside foreground)
+  // Fill only small pinhole speckles (< 0.35% of image area) so soil/coins/glass stay 100% solid
+  const maxPinholeArea = Math.max(64, Math.floor(total * 0.0035));
+  const compQueue = new Int32Array(total);
 
-      if (bgNeighbors > 0) {
-        const p = i * 4;
-        const dist = minColorDist(data[p], data[p + 1], data[p + 2]);
-        const ratio = Math.min(1, Math.max(0, (dist - tolerance * 0.55) / (tolerance * 0.85)));
-        alphaMask[i] = Math.round(ratio * 240);
+  for (let i = 0; i < total; i++) {
+    if (visited[i] || out[i] >= 128) continue;
+
+    let cHead = 0;
+    let cTail = 0;
+    visited[i] = 1;
+    compQueue[cTail++] = i;
+
+    while (cHead < cTail) {
+      const idx = compQueue[cHead++];
+      const x = idx % width;
+      const y = (idx - x) / width;
+
+      if (x > 0 && !visited[idx - 1] && out[idx - 1] < 128) {
+        visited[idx - 1] = 1;
+        compQueue[cTail++] = idx - 1;
+      }
+      if (x < width - 1 && !visited[idx + 1] && out[idx + 1] < 128) {
+        visited[idx + 1] = 1;
+        compQueue[cTail++] = idx + 1;
+      }
+      if (y > 0 && !visited[idx - width] && out[idx - width] < 128) {
+        visited[idx - width] = 1;
+        compQueue[cTail++] = idx - width;
+      }
+      if (y < height - 1 && !visited[idx + width] && out[idx + width] < 128) {
+        visited[idx + width] = 1;
+        compQueue[cTail++] = idx + width;
+      }
+    }
+
+    if (cTail <= maxPinholeArea) {
+      for (let k = 0; k < cTail; k++) {
+        out[compQueue[k]] = 255;
       }
     }
   }
 
-  return alphaMask;
+  return out;
 }
 
 /**
- * Dual-Resolution Full-HD Segmentation Pipeline:
- * 1. Computes segmentation on <= 768px working buffer for 1-2s speed.
- * 2. Strict 3.5-second timeout guard on Deep AI ONNX mode with automatic instant fallback.
- * 3. Upscales alpha mask with high-quality smoothing & sub-pixel AA back onto Full HD/4K original pixels.
+ * Upscales neural alpha mask to exact full HD/4K dimensions with high-quality bicubic/bilinear smoothing.
+ */
+function upscaleNeuralMaskToFull(
+  workMask: Uint8ClampedArray,
+  workW: number,
+  workH: number,
+  fullW: number,
+  fullH: number
+): Uint8ClampedArray {
+  if (workW === fullW && workH === fullH) {
+    return workMask;
+  }
+
+  const maskCanvas = document.createElement('canvas');
+  maskCanvas.width = workW;
+  maskCanvas.height = workH;
+  const mCtx = maskCanvas.getContext('2d');
+  if (!mCtx) return new Uint8ClampedArray(fullW * fullH).fill(255);
+
+  const mImg = mCtx.createImageData(workW, workH);
+  for (let i = 0; i < workMask.length; i++) {
+    const a = workMask[i];
+    const p = i * 4;
+    mImg.data[p] = a;
+    mImg.data[p + 1] = a;
+    mImg.data[p + 2] = a;
+    mImg.data[p + 3] = 255;
+  }
+  mCtx.putImageData(mImg, 0, 0);
+
+  const outCanvas = document.createElement('canvas');
+  outCanvas.width = fullW;
+  outCanvas.height = fullH;
+  const oCtx = outCanvas.getContext('2d', { willReadFrequently: true });
+  if (!oCtx) return new Uint8ClampedArray(fullW * fullH).fill(255);
+
+  oCtx.imageSmoothingEnabled = true;
+  oCtx.imageSmoothingQuality = 'high';
+  oCtx.drawImage(maskCanvas, 0, 0, fullW, fullH);
+  const upscaledData = oCtx.getImageData(0, 0, fullW, fullH).data;
+
+  const fullMask = new Uint8ClampedArray(fullW * fullH);
+  for (let i = 0; i < fullMask.length; i++) {
+    fullMask[i] = upscaledData[i * 4];
+  }
+  return fullMask;
+}
+
+/**
+ * Runs genuine Neural AI Segmentation via @imgly/background-removal (isnet_fp16 / isnet / isnet_quint8).
+ * Tries WebGL/WebGPU first and automatically falls back to WASM CPU execution if WebGPU is unavailable,
+ * with zero cheap corner-color threshold fallbacks.
  */
 export async function segmentImageData(
   fullImageData: ImageData,
   options?: {
     preference?: EnginePreference;
-    model?: 'isnet_fp16' | 'isnet_quint8';
-    timeoutMs?: number;
     onProgress?: (percent: number, label: string) => void;
   }
 ): Promise<SegmentationResult> {
-  const preference = options?.preference ?? 'instant-hd';
-  const timeoutMs = options?.timeoutMs ?? AI_TIMEOUT_MS;
+  const model: EnginePreference = options?.preference ?? 'isnet_fp16';
 
-  options?.onProgress?.(35, 'Detecting subject (1/2)...');
-  await new Promise((r) => setTimeout(r, 16));
-
-  const { workImageData, workWidth, workHeight } = downscaleForWorkingMask(fullImageData);
-  let workMask: Uint8ClampedArray | null = null;
-  let engineUsed: 'ai' | 'instant-hd' = 'instant-hd';
-
-  if (preference === 'deep-ai') {
-    const workCanvas = imageDataToCanvas(workImageData);
-    const blob = await new Promise<Blob | null>((resolve) => workCanvas.toBlob(resolve, 'image/png'));
-
-    if (blob) {
-      try {
-        const aiPromise = removeBackground(blob, {
-          model: options?.model ?? 'isnet_quint8',
-          proxyToWorker: true,
-          output: { format: 'image/png', quality: 1 },
-          progress: (key: string, current: number, total: number) => {
-            if (!options?.onProgress) return;
-            const ratio = total > 0 ? Math.min(1, current / total) : 0.4;
-            const pct = Math.round(35 + ratio * 35);
-            const label = key.includes('fetch')
-              ? 'Detecting subject (1/2)...'
-              : 'Detecting subject (1/2)...';
-            options.onProgress(pct, label);
-          },
-        });
-
-        const timeoutPromise = new Promise<never>((_, reject) => {
-          setTimeout(() => reject(new Error('Deep AI ONNX timed out after 3.5s')), timeoutMs);
-        });
-
-        const resultBlob = await Promise.race([aiPromise, timeoutPromise]);
-        const url = URL.createObjectURL(resultBlob);
-        try {
-          const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-            const el = new Image();
-            el.onload = () => resolve(el);
-            el.onerror = () => reject(new Error('Failed to decode AI output'));
-            el.src = url;
-          });
-
-          const outCanvas = document.createElement('canvas');
-          outCanvas.width = workWidth;
-          outCanvas.height = workHeight;
-          const outCtx = outCanvas.getContext('2d', { willReadFrequently: true });
-          if (outCtx) {
-            outCtx.drawImage(img, 0, 0, workWidth, workHeight);
-            const outData = outCtx.getImageData(0, 0, workWidth, workHeight).data;
-            workMask = new Uint8ClampedArray(workWidth * workHeight);
-            for (let i = 0; i < workMask.length; i++) {
-              workMask[i] = outData[i * 4 + 3];
-            }
-            engineUsed = 'ai';
-          }
-        } finally {
-          URL.revokeObjectURL(url);
-        }
-      } catch {
-        // Automatic instant fallback on 3.5s timeout or CORS/network error
-        workMask = null;
-      }
-    }
-  }
-
-  if (!workMask) {
-    workMask = smartEdgeRemoveBackground(workImageData, 36);
-    engineUsed = 'instant-hd';
-  }
-
-  options?.onProgress?.(80, 'Applying Full-HD Alpha Mask (2/2)...');
-  await new Promise((r) => setTimeout(r, 16));
-
-  const fullAlphaMask = upscaleAndRefineMask(
-    workMask,
-    workWidth,
-    workHeight,
-    fullImageData.width,
-    fullImageData.height
+  options?.onProgress?.(10, `Initializing Neural AI (${model})...`);
+  const { canvas: workCanvas, workWidth, workHeight } = prepareNeuralInputCanvas(fullImageData);
+  const blob = await new Promise<Blob | null>((resolve) =>
+    workCanvas.toBlob(resolve, 'image/png')
   );
+  if (!blob) {
+    throw new Error('Failed to encode image buffer for neural AI segmentation.');
+  }
 
-  options?.onProgress?.(100, 'Applying Full-HD Alpha Mask (2/2)...');
-  return { alphaMask: fullAlphaMask, engineUsed };
+  const runWithDevice = async (device: 'gpu' | 'cpu'): Promise<Blob> => {
+    return removeBackground(blob, {
+      model,
+      device,
+      proxyToWorker: false,
+      output: {
+        format: 'image/png',
+        quality: 1,
+      },
+      progress: (key: string, current: number, total: number) => {
+        if (!options?.onProgress) return;
+        const ratio = total > 0 ? Math.min(1, current / total) : 0.5;
+        const pct = Math.round(12 + ratio * 76);
+        const label = key.includes('fetch')
+          ? `Downloading Neural AI Model (${Math.round(ratio * 100)}%)...`
+          : `Running Neural AI Segmentation (${Math.round(ratio * 100)}%)...`;
+        options.onProgress(pct, label);
+      },
+    });
+  };
+
+  let resultBlob: Blob;
+  try {
+    resultBlob = await runWithDevice('gpu');
+  } catch {
+    options?.onProgress?.(25, `Running Neural AI on WebAssembly CPU (${model})...`);
+    resultBlob = await runWithDevice('cpu');
+  }
+
+  options?.onProgress?.(92, 'Refining edges and full-HD alpha mask...');
+  const url = URL.createObjectURL(resultBlob);
+
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('Failed to decode neural segmentation mask.'));
+      el.src = url;
+    });
+
+    const outCanvas = document.createElement('canvas');
+    outCanvas.width = workWidth;
+    outCanvas.height = workHeight;
+    const outCtx = outCanvas.getContext('2d', { willReadFrequently: true });
+    if (!outCtx) throw new Error('Canvas 2D context unavailable.');
+    outCtx.drawImage(img, 0, 0, workWidth, workHeight);
+    const outData = outCtx.getImageData(0, 0, workWidth, workHeight).data;
+
+    const rawWorkMask = new Uint8ClampedArray(workWidth * workHeight);
+    for (let i = 0; i < rawWorkMask.length; i++) {
+      rawWorkMask[i] = outData[i * 4 + 3];
+    }
+
+    const solidWorkMask = refineNeuralAlphaIntegrity(rawWorkMask, workWidth, workHeight);
+    const fullAlphaMask = upscaleNeuralMaskToFull(
+      solidWorkMask,
+      workWidth,
+      workHeight,
+      fullImageData.width,
+      fullImageData.height
+    );
+
+    options?.onProgress?.(100, 'Cutout complete');
+    return { alphaMask: fullAlphaMask, modelUsed: model };
+  } finally {
+    URL.revokeObjectURL(url);
+  }
 }
 
 /**
- * Applies fast edge-aware feathering only around alpha transition zones.
+ * True separable Gaussian alpha smoothing that softens outer edge transitions
+ * without eating into or eroding solid interior subject cores.
  */
-export function applyFeatherToMask(
+export function applyGaussianFeatherToMask(
   mask: Uint8ClampedArray,
   width: number,
   height: number,
-  radius: number
+  featherAmount: number
 ): Uint8ClampedArray {
-  if (radius <= 0) return mask;
-  const r = Math.min(8, Math.max(1, Math.round(radius / 2)));
-  const temp = new Uint8ClampedArray(mask.length);
+  if (featherAmount <= 0) return mask;
+
+  const sigma = Math.max(0.6, featherAmount * 0.55);
+  const radius = Math.min(10, Math.max(1, Math.ceil(sigma * 2.2)));
+  const kernelSize = radius * 2 + 1;
+  const kernel = new Float32Array(kernelSize);
+  let kSum = 0;
+  for (let i = -radius; i <= radius; i++) {
+    const w = Math.exp(-(i * i) / (2 * sigma * sigma));
+    kernel[i + radius] = w;
+    kSum += w;
+  }
+  for (let i = 0; i < kernelSize; i++) {
+    kernel[i] /= kSum;
+  }
+
+  const temp = new Float32Array(mask.length);
   const out = new Uint8ClampedArray(mask.length);
 
+  // Horizontal Gaussian pass
   for (let y = 0; y < height; y++) {
     const row = y * width;
     for (let x = 0; x < width; x++) {
-      const cur = mask[row + x];
-      const xStart = Math.max(0, x - r);
-      const xEnd = Math.min(width - 1, x + r);
-      let sum = 0;
-      let count = 0;
-      for (let k = xStart; k <= xEnd; k++) {
-        sum += mask[row + k];
-        count++;
+      const center = mask[row + x];
+      // Fast skip if deep interior or deep exterior
+      if (
+        (center === 255 || center === 0) &&
+        x >= radius &&
+        x < width - radius &&
+        mask[row + x - radius] === center &&
+        mask[row + x + radius] === center
+      ) {
+        temp[row + x] = center;
+        continue;
       }
-      const avg = sum / count;
-      temp[row + x] =
-        cur === 255 && avg === 255 ? 255 : cur === 0 && avg === 0 ? 0 : Math.round(avg);
+
+      let sum = 0;
+      for (let k = -radius; k <= radius; k++) {
+        const sx = Math.min(width - 1, Math.max(0, x + k));
+        sum += mask[row + sx] * kernel[k + radius];
+      }
+      temp[row + x] = sum;
     }
   }
 
+  // Vertical Gaussian pass (preserve solid subject core by keeping max of core or smoothed transition)
   for (let y = 0; y < height; y++) {
-    const yStart = Math.max(0, y - r);
-    const yEnd = Math.min(height - 1, y + r);
     for (let x = 0; x < width; x++) {
-      let sum = 0;
-      let count = 0;
-      for (let k = yStart; k <= yEnd; k++) {
-        sum += temp[k * width + x];
-        count++;
+      const idx = y * width + x;
+      const orig = mask[idx];
+      if (
+        (orig === 255 || orig === 0) &&
+        y >= radius &&
+        y < height - radius &&
+        temp[(y - radius) * width + x] === orig &&
+        temp[(y + radius) * width + x] === orig
+      ) {
+        out[idx] = orig;
+        continue;
       }
-      out[y * width + x] = Math.round(sum / count);
+
+      let sum = 0;
+      for (let k = -radius; k <= radius; k++) {
+        const sy = Math.min(height - 1, Math.max(0, y + k));
+        sum += temp[sy * width + x] * kernel[k + radius];
+      }
+
+      // Prevent Gaussian blur from eroding solid interior subject pixels:
+      // only soften outer drop-off pixels where original alpha < 250 or blurred alpha drops slightly near edge
+      if (orig >= 250) {
+        // Keep deep interior solid while allowing 1-2px gentle outer anti-aliasing
+        out[idx] = Math.round(Math.max(orig * 0.85 + sum * 0.15, sum));
+      } else {
+        out[idx] = Math.min(255, Math.max(0, Math.round(sum)));
+      }
     }
   }
 
@@ -595,8 +541,8 @@ function hexToRgb(hex: string): [number, number, number] {
 }
 
 /**
- * Composites full-resolution original ImageData + editable alphaMask + edge color decontamination
- * + optional feather + sticker outline + drop shadow onto a crisp full-HD HTMLCanvasElement.
+ * Composites full-resolution original ImageData + editable alphaMask + Edge Color Decontamination (Defringe)
+ * + true Gaussian Feather + Sticker Outline + Drop Shadow onto a full-HD HTMLCanvasElement.
  */
 export function renderCutoutLayerCanvas(
   original: ImageData,
@@ -605,7 +551,9 @@ export function renderCutoutLayerCanvas(
 ): HTMLCanvasElement {
   const { width, height } = original;
   const effectiveMask =
-    refine.feather > 0 ? applyFeatherToMask(alphaMask, width, height, refine.feather) : alphaMask;
+    refine.feather > 0
+      ? applyGaussianFeatherToMask(alphaMask, width, height, refine.feather)
+      : alphaMask;
 
   const subjectCanvas = document.createElement('canvas');
   subjectCanvas.width = width;
@@ -616,8 +564,8 @@ export function renderCutoutLayerCanvas(
   const cutoutData = sCtx.createImageData(width, height);
   const src = original.data;
   const dst = cutoutData.data;
+  const doDefringe = refine.defringe !== false;
 
-  // Composite with edge color decontamination (reduces background spill on semi-transparent fringes)
   for (let y = 0; y < height; y++) {
     const row = y * width;
     for (let x = 0; x < width; x++) {
@@ -633,18 +581,18 @@ export function renderCutoutLayerCanvas(
         continue;
       }
 
-      if (a < 245 && x > 1 && x < width - 2 && y > 1 && y < height - 2) {
-        // Sample nearby solid foreground pixel to replace background color spill
+      // Edge Color Decontamination (Defringe): strips green/background color spill on boundary fringes
+      if (doDefringe && a < 248 && x > 2 && x < width - 3 && y > 2 && y < height - 3) {
         let rSum = 0;
         let gSum = 0;
         let bSum = 0;
         let hits = 0;
-        const offsets = [-2, 0, 2];
-        for (const dy of offsets) {
-          for (const dx of offsets) {
+
+        for (let dy = -3; dy <= 3; dy += 2) {
+          for (let dx = -3; dx <= 3; dx += 2) {
             if (dx === 0 && dy === 0) continue;
             const nIdx = (y + dy) * width + (x + dx);
-            if (effectiveMask[nIdx] >= 245) {
+            if (effectiveMask[nIdx] >= 244) {
               const np = nIdx * 4;
               rSum += src[np];
               gSum += src[np + 1];
@@ -653,11 +601,26 @@ export function renderCutoutLayerCanvas(
             }
           }
         }
+
         if (hits > 0) {
-          const blend = 0.72;
-          dst[p] = Math.round(src[p] * (1 - blend) + (rSum / hits) * blend);
-          dst[p + 1] = Math.round(src[p + 1] * (1 - blend) + (gSum / hits) * blend);
-          dst[p + 2] = Math.round(src[p + 2] * (1 - blend) + (bSum / hits) * blend);
+          const fgR = rSum / hits;
+          const fgG = gSum / hits;
+          const fgB = bSum / hits;
+          const spillFactor = Math.min(0.92, 0.45 + (1 - a / 255) * 0.55);
+
+          let outR = src[p] * (1 - spillFactor) + fgR * spillFactor;
+          let outG = src[p + 1] * (1 - spillFactor) + fgG * spillFactor;
+          let outB = src[p + 2] * (1 - spillFactor) + fgB * spillFactor;
+
+          // Additional green-spill neutralization if edge pixel still has excess green over foreground
+          const maxRb = Math.max(outR, outB);
+          if (outG > maxRb * 1.06 && fgG <= Math.max(fgR, fgB) * 1.05) {
+            outG = maxRb * 1.02;
+          }
+
+          dst[p] = Math.round(outR);
+          dst[p + 1] = Math.round(outG);
+          dst[p + 2] = Math.round(outB);
           dst[p + 3] = a;
           continue;
         }

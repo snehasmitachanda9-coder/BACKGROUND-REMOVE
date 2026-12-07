@@ -1,8 +1,9 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { LandingView } from './components/LandingView';
 import { TopNav } from './components/TopNav';
 import { WorkspaceView } from './components/WorkspaceView';
 import type { AppView, StudioTab } from './types/studio';
+import { warmupNeuralModel } from './utils/segmentation';
 
 export default function App() {
   const [view, setView] = useState<AppView>('landing');
@@ -13,6 +14,11 @@ export default function App() {
     name: string;
   } | null>(null);
   const [pendingSampleGif, setPendingSampleGif] = useState<'mascot' | 'rocket' | null>(null);
+
+  // Preload high-accuracy neural ISNet model in background for fast workspace execution
+  useEffect(() => {
+    warmupNeuralModel('isnet_fp16');
+  }, []);
 
   const handleOpenMode = (tab: StudioTab, sectionHint?: 'brush' | 'backdrops') => {
     setActiveTab(tab);
@@ -76,8 +82,8 @@ export default function App() {
 
       <footer className="border-t border-slate-200 bg-white">
         <div className="mx-auto flex max-w-[1440px] flex-col items-center justify-between gap-2 px-4 py-4 text-xs text-slate-500 sm:flex-row sm:px-6 lg:px-8">
-          <span>MagicCut Studio — 100% Client-Side Photo & Animated GIF Background Remover</span>
-          <span>All processing runs locally in your browser</span>
+          <span>JIT BACKGROUND REMOVE — 100% Client-Side Neural AI Photo & Animated GIF Remover</span>
+          <span>Powered by browser-local ONNX WebAssembly segmentation</span>
         </div>
       </footer>
     </div>

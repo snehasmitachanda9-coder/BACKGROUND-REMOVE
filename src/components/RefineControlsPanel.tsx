@@ -150,7 +150,7 @@ export const RefineControlsPanel: React.FC<RefineControlsPanelProps> = ({
           <div className="flex items-center justify-between text-xs">
             <span className="font-medium text-slate-700">Edge Feather / Smoothness</span>
             <span className="font-mono-tabular font-semibold text-slate-900">
-              {refine.feather === 0 ? 'Sharp' : `${refine.feather} px`}
+              {refine.feather === 0 ? 'Sharp' : `${refine.feather} px Gaussian`}
             </span>
           </div>
           <input
@@ -164,6 +164,35 @@ export const RefineControlsPanel: React.FC<RefineControlsPanelProps> = ({
             }
             className="mt-1.5 w-full accent-blue-600"
           />
+        </div>
+
+        {/* Edge Color Decontamination (Defringe) */}
+        <div className="flex items-center justify-between rounded-xl border border-slate-200 px-3 py-2">
+          <div>
+            <span className="block text-xs font-semibold text-slate-800">
+              Edge Color Defringe
+            </span>
+            <span className="block text-[11px] text-slate-500">
+              Strips green &amp; backdrop color halos
+            </span>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={refine.defringe}
+            onClick={() =>
+              onRefineChange({ ...refine, defringe: !refine.defringe })
+            }
+            className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
+              refine.defringe ? 'bg-emerald-600' : 'bg-slate-200'
+            }`}
+          >
+            <span
+              className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow transition-transform ${
+                refine.defringe ? 'translate-x-5' : 'translate-x-0'
+              }`}
+            />
+          </button>
         </div>
 
         {/* Zoom Controls */}

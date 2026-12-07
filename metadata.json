@@ -1,6 +1,6 @@
 {
-  "name": "MagicCut Studio — Photo & GIF B-Remove",
-  "description": "100% client-side AI Photo and Animated GIF background remover with manual magic brush refinement, before/after comparison, studio backdrops, and HD transparent PNG and GIF export.",
+  "name": "JIT BACKGROUND REMOVE — Photo & GIF B-Remove",
+  "description": "100% client-side neural AI Photo and Animated GIF background remover powered by ISNet WebAssembly/WebGL segmentation, edge color decontamination, manual refine brush, and studio backdrops.",
   "requestFramePermissions": [],
   "majorCapabilities": []
 }

@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { ArrowRight, Film, Image as ImageIcon, Layers, Paintbrush, ShieldCheck } from 'lucide-react';
 import type { StudioTab } from '../types/studio';
-import { fileOrUrlToImageData, smartEdgeRemoveBackground } from '../utils/segmentation';
+import { fileOrUrlToImageData, segmentImageData } from '../utils/segmentation';
 
 interface LandingViewProps {
   onOpenMode: (tab: StudioTab) => void;
@@ -17,13 +17,14 @@ export const LandingView: React.FC<LandingViewProps> = ({
   const gifCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const [sneakerCutoutUrl, setSneakerCutoutUrl] = useState<string | null>(null);
 
-  // Instant authentic transparent cutout preview for Photo B-Remove landing card
+  // Real neural AI cutout preview for Photo B-Remove landing card
   useEffect(() => {
     let cancelled = false;
     void fileOrUrlToImageData('/src/assets/images/sample_product_sneaker_1796532265670.jpg', 480)
-      .then(({ imageData, width, height }) => {
+      .then(async ({ imageData, width, height }) => {
         if (cancelled) return;
-        const mask = smartEdgeRemoveBackground(imageData, 32);
+        const seg = await segmentImageData(imageData, { preference: 'isnet_fp16' });
+        if (cancelled) return;
         const canvas = document.createElement('canvas');
         canvas.width = width;
         canvas.height = height;
@@ -31,14 +32,14 @@ export const LandingView: React.FC<LandingViewProps> = ({
         if (!ctx) return;
         const out = ctx.createImageData(width, height);
         out.data.set(imageData.data);
-        for (let i = 0; i < mask.length; i++) {
-          out.data[i * 4 + 3] = mask[i];
+        for (let i = 0; i < seg.alphaMask.length; i++) {
+          out.data[i * 4 + 3] = seg.alphaMask[i];
         }
         ctx.putImageData(out, 0, 0);
         setSneakerCutoutUrl(canvas.toDataURL('image/png'));
       })
       .catch(() => {
-        // Fallback to original image if canvas fails
+        // Keep clean original sneaker photo if model is still warming up
       });
     return () => {
       cancelled = true;
@@ -111,29 +112,29 @@ export const LandingView: React.FC<LandingViewProps> = ({
     <main className="mx-auto max-w-[1280px] px-4 py-10 sm:px-6 sm:py-14 lg:px-8">
       {/* Hero Header */}
       <section className="mx-auto max-w-3xl text-center">
-        <p className="text-sm font-medium text-blue-600 tracking-tight">
-          100% Browser-Based · Zero API Keys Required · Instant HD Export
+        <p className="text-sm font-semibold text-emerald-700 tracking-tight">
+          JIT BACKGROUND REMOVE · Neural AI Segmentation · Zero Server Uploads
         </p>
         <h1
           className="mt-3 font-display text-4xl font-bold tracking-tight text-slate-900 sm:text-5xl lg:text-[3.25rem] lg:leading-[1.12]"
           style={{ textWrap: 'balance' }}
         >
-          Remove backgrounds from photos and animated GIFs in seconds
+          Remove backgrounds from photos and animated GIFs with neural precision
         </h1>
         <p className="mt-4 text-base leading-relaxed text-slate-600 sm:text-lg">
-          Choose your studio mode below to isolate subjects with AI segmentation, refine details with the Magic Brush, and swap in custom backdrops.
+          Choose your studio mode below to isolate solid, hole-free subjects with ISNet AI segmentation, strip edge fringes, and swap in custom backdrops.
         </p>
       </section>
 
       {/* Dual-Mode Interactive Cards */}
       <section className="mt-10 grid grid-cols-1 gap-6 lg:grid-cols-2 items-stretch">
         {/* Card 1: Photo B-Remove */}
-        <article className="group flex flex-col justify-between rounded-2xl border border-slate-200 bg-white p-6 sm:p-8 shadow-sm transition-all duration-200 hover:border-blue-400 hover:shadow-md">
+        <article className="group flex flex-col justify-between rounded-2xl border border-slate-200 bg-white p-6 sm:p-8 shadow-sm transition-all duration-200 hover:border-emerald-500 hover:shadow-md">
           <div>
             <div className="flex items-start justify-between gap-4">
               <div>
                 <div className="flex items-center gap-2.5">
-                  <span className="inline-flex h-10 w-10 items-center justify-center rounded-xl bg-blue-50 text-blue-600">
+                  <span className="inline-flex h-10 w-10 items-center justify-center rounded-xl bg-emerald-50 text-emerald-600">
                     <ImageIcon className="h-5 w-5" />
                   </span>
                   <h2 className="font-display text-2xl font-bold tracking-tight text-slate-900">
@@ -157,7 +158,7 @@ export const LandingView: React.FC<LandingViewProps> = ({
                   onOpenMode('photo');
                 }
               }}
-              className="mt-6 relative h-56 w-full overflow-hidden rounded-xl border border-slate-200 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+              className="mt-6 relative h-56 w-full overflow-hidden rounded-xl border border-slate-200 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600"
             >
               <div className="grid h-full w-full grid-cols-2">
                 <div className="relative h-full overflow-hidden bg-slate-200">
@@ -181,7 +182,7 @@ export const LandingView: React.FC<LandingViewProps> = ({
                     referrerPolicy="no-referrer"
                     className="h-full w-full object-contain"
                   />
-                  <span className="absolute bottom-2.5 right-2.5 rounded-md bg-blue-600 px-2 py-0.5 text-xs font-medium text-white">
+                  <span className="absolute bottom-2.5 right-2.5 rounded-md bg-emerald-600 px-2 py-0.5 text-xs font-medium text-white">
                     HD Cutout
                   </span>
                 </div>

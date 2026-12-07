@@ -1,0 +1,9 @@
+{
+  "name": "JIT BACKGROUND REMOVE",
+  "short_name": "JIT BG Remove",
+  "description": "100% browser-based neural AI Photo and Animated GIF background remover with edge defringe, Gaussian feathering, and studio backdrops.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#F8FAFC",
+  "theme_color": "#059669"
+}

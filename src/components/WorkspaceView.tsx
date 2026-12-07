@@ -60,6 +60,7 @@ interface WorkspaceViewProps {
 
 const DEFAULT_REFINE: RefineOptions = {
   feather: 0,
+  defringe: true,
   stickerOutline: false,
   outlineColor: '#FFFFFF',
   outlineWidth: 6,
@@ -78,7 +79,7 @@ function downloadBlob(blob: Blob, filename: string) {
 }
 
 function baseFileName(name: string): string {
-  return name.replace(/\.[^/.]+$/, '') || 'magiccut-export';
+  return name.replace(/\.[^/.]+$/, '') || 'jit-background-remove';
 }
 
 export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
@@ -91,7 +92,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
   pendingSampleGif,
   onConsumePendingGif,
 }) => {
-  const [enginePref, setEnginePref] = useState<EnginePreference>('instant-hd');
+  const [enginePref, setEnginePref] = useState<EnginePreference>('isnet_fp16');
   const [background, setBackground] = useState<BackgroundState>(DEFAULT_BACKGROUND_STATE);
   const [refine, setRefine] = useState<RefineOptions>(DEFAULT_REFINE);
   const [brushMode, setBrushMode] = useState<BrushMode>('none');
@@ -157,7 +158,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
     return () => window.clearTimeout(timer);
   }, [activeTab, gifProject, isGifPlaying, brushMode, activeFrameIdx]);
 
-  // Process Photo Input (Dual-Resolution Full-HD Pipeline)
+  // Process Photo Input (Neural AI ISNet + Full-HD Pipeline)
   const processPhotoInput = useCallback(
     async (source: File | string, fileName?: string) => {
       setErrorMsg(null);
@@ -166,23 +167,20 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
       setPhotoViewMode('slider');
       setProgress({
         active: true,
-        stageLabel: 'Detecting subject (1/2)...',
-        percent: 20,
+        stageLabel: `Initializing Neural AI (${enginePref})...`,
+        percent: 8,
       });
 
       try {
-        // Yield a frame so progress UI paints immediately without stalling
         await new Promise((r) => setTimeout(r, 16));
         const decoded = await fileOrUrlToImageData(source);
         const seg = await segmentImageData(decoded.imageData, {
           preference: enginePref,
-          model: 'isnet_fp16',
-          timeoutMs: 3500,
           onProgress: (pct, label) => {
             setProgress({
               active: true,
               stageLabel: label,
-              percent: Math.max(20, Math.min(98, pct)),
+              percent: Math.max(8, Math.min(99, pct)),
             });
           },
         });
@@ -195,7 +193,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
           originalImageData: decoded.imageData,
           originalDataUrl: decoded.dataUrl,
           alphaMask: seg.alphaMask,
-          engineUsed: seg.engineUsed,
+          modelUsed: seg.modelUsed,
         };
 
         setPhotoProject((prev) => {
@@ -213,14 +211,14 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
         setErrorMsg(
           err instanceof Error
             ? err.message
-            : 'Unable to process this image. Please try another JPG, PNG, or WebP file.'
+            : 'Neural AI segmentation failed. Please verify your network connection for the first-time ONNX model download and try again.'
         );
       }
     },
     [enginePref]
   );
 
-  // Process Animated GIF Input
+  // Process Animated GIF Input (Frame-by-Frame Neural AI Segmentation)
   const processGifInput = useCallback(
     async (file: File) => {
       setErrorMsg(null);
@@ -246,7 +244,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
 
         setProgress({
           active: true,
-          stageLabel: `Removing background: Frame 1 of ${total}...`,
+          stageLabel: `Running Neural AI (${enginePref}): Frame 1 of ${total}...`,
           percent: 10,
           currentFrame: 1,
           totalFrames: total,
@@ -255,14 +253,14 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
         const result = await processGifFrames(
           decoded,
           enginePref,
-          ({ current, total: totalCount, previewDataUrl }) => {
+          ({ current, total: totalCount, previewDataUrl, detailLabel }) => {
             setProgress({
               active: true,
-              stageLabel: `Removing background: Frame ${current} of ${totalCount}...`,
+              stageLabel: detailLabel || `Removing background: Frame ${current} of ${totalCount}...`,
               percent: Math.round((current / totalCount) * 100),
               currentFrame: current,
               totalFrames: totalCount,
-              previewDataUrl,
+              previewDataUrl: previewDataUrl || null,
             });
           },
           controller.signal
@@ -275,12 +273,17 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
           height: decoded.height,
           frames: result.frames,
           originalDataUrl: URL.createObjectURL(file),
-          engineUsed: result.engineUsed,
+          modelUsed: result.modelUsed,
           wasScaled: decoded.wasScaled,
           originalDimensions: decoded.originalDimensions,
         };
 
-        setGifProject(project);
+        setGifProject((prev) => {
+          if (prev?.originalDataUrl.startsWith('blob:')) {
+            URL.revokeObjectURL(prev.originalDataUrl);
+          }
+          return project;
+        });
         setInitialGifMasks(result.frames.map((f) => new Uint8ClampedArray(f.alphaMask)));
         setGifUndoStack([]);
         setGifRedoStack([]);
@@ -294,7 +297,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
         setErrorMsg(
           err instanceof Error
             ? err.message
-            : 'Unable to decode this GIF. Please upload a valid animated .gif file.'
+            : 'Unable to process this GIF with neural AI. Please verify network access for model download and try again.'
         );
       }
     },
@@ -529,7 +532,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
       if (!blob) throw new Error('Export failed.');
       downloadBlob(
         blob,
-        `${baseFileName(photoProject.fileName)}-magiccut.${format}`
+        `${baseFileName(photoProject.fileName)}-jitbg.${format}`
       );
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Export failed.');
@@ -550,7 +553,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
           background,
           (pct) => setExportStatus(`Encoding HD GIF (${pct}%)...`)
         );
-        downloadBlob(blob, `${baseFileName(gifProject.fileName)}-magiccut.gif`);
+        downloadBlob(blob, `${baseFileName(gifProject.fileName)}-jitbg.gif`);
       } else if (format === 'webp') {
         setExportStatus('Encoding Lossless Animated WebP (0%)...');
         const { blob, ext } = await exportLosslessAnimatedWebpBlob(
@@ -559,11 +562,11 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
           background,
           (pct) => setExportStatus(`Encoding Lossless Animated WebP (${pct}%)...`)
         );
-        downloadBlob(blob, `${baseFileName(gifProject.fileName)}-magiccut.${ext}`);
+        downloadBlob(blob, `${baseFileName(gifProject.fileName)}-jitbg.${ext}`);
       } else {
         setExportStatus('Building PNG Sprite Sheet...');
         const blob = await exportGifSpriteSheetBlob(gifProject.frames, refine, background);
-        downloadBlob(blob, `${baseFileName(gifProject.fileName)}-spritesheet.png`);
+        downloadBlob(blob, `${baseFileName(gifProject.fileName)}-jitbg-spritesheet.png`);
       }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'GIF export failed.');
@@ -629,14 +632,15 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
         <div className="flex flex-wrap items-center gap-3">
           <label className="flex items-center gap-2 text-xs font-medium text-slate-600">
             <SlidersHorizontal className="h-3.5 w-3.5 text-slate-400" />
-            <span>Engine:</span>
+            <span>AI Model:</span>
             <select
               value={enginePref}
               onChange={(e) => setEnginePref(e.target.value as EnginePreference)}
-              className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+              className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600"
             >
-              <option value="instant-hd">⚡ Instant Smart Cutout (HD 1-2 Sec)</option>
-              <option value="deep-ai">🧠 Deep AI ONNX (3.5s Max)</option>
+              <option value="isnet_fp16">Neural AI High Precision (isnet_fp16)</option>
+              <option value="isnet">Neural AI Studio Max (isnet)</option>
+              <option value="isnet_quint8">Neural AI Fast (isnet_quint8)</option>
             </select>
           </label>
 
@@ -872,7 +876,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                       <>
                         {photoProject.width} × {photoProject.height} px
                         <span aria-hidden="true"> · </span>
-                        {photoProject.engineUsed === 'ai' ? 'Deep AI ONNX' : 'Instant HD Cutout'}
+                        Neural AI ({photoProject.modelUsed})
                       </>
                     ) : gifProject ? (
                       <>
