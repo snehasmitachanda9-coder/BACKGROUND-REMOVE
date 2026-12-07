@@ -139,9 +139,9 @@ export async function processGifFrames(
     const seg = await segmentImageData(frame.imageData, {
       preference,
       maxInferenceDim: GIF_INFERENCE_MAX_DIM,
-      timeoutMs: timeoutOverrideMs ?? 6000,
+      timeoutMs: timeoutOverrideMs ?? 18000,
       onProgress: (_pct, detailLabel) => {
-        if (idx === 0 && detailLabel.includes('Caching')) {
+        if (idx === 0 && (detailLabel.includes('Downloading') || detailLabel.includes('Initializing'))) {
           onFrameProgress({
             current: Math.max(1, completed),
             total,
@@ -180,11 +180,9 @@ export async function processGifFrames(
 
   if (total > 0) {
     if (signal?.aborted) throw new Error('Cancelled');
-    // Warm up / execute frame 0 first so all subsequent batched frames share the cached session
-    await processSingleFrame(0, 6000);
+    // Warm up / execute frame 0 first so all subsequent batched frames share the cached MediaPipe session
+    await processSingleFrame(0, 18000);
   }
-
-  const useInstantBudget = finalModelLabel.includes('fast fallback') ? 50 : 6000;
 
   for (let start = 1; start < total; start += GIF_BATCH_SIZE) {
     if (signal?.aborted) {
@@ -194,7 +192,7 @@ export async function processGifFrames(
     for (let j = start; j < Math.min(total, start + GIF_BATCH_SIZE); j++) {
       batchIndices.push(j);
     }
-    await Promise.all(batchIndices.map((idx) => processSingleFrame(idx, useInstantBudget)));
+    await Promise.all(batchIndices.map((idx) => processSingleFrame(idx, 12000)));
     await new Promise((r) => setTimeout(r, 4));
   }
 

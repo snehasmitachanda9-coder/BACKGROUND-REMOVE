@@ -1,14 +1,16 @@
-import { preload, removeBackground } from '@imgly/background-removal';
+import { FilesetResolver, ImageSegmenter } from '@mediapipe/tasks-vision';
 import type { EnginePreference } from '../types/studio';
 
-const MODEL_CACHE_NAME = 'jit-bg-onnx-models-v1';
-const IDB_NAME = 'jit-bg-onnx-idb';
-const IDB_STORE = 'assets';
+const MODEL_CACHE_NAME = 'jit-mediapipe-models-v1';
+const IDB_NAME = 'jit-mediapipe-idb';
+const IDB_STORE = 'models';
 
-let cacheInstalled = false;
-let ortConfigured = false;
-let modelReady = false;
-let preloadPromise: Promise<void> | null = null;
+const MODEL_URLS: Record<EnginePreference, string> = {
+  deeplab_v3:
+    'https://storage.googleapis.com/mediapipe-models/image_segmenter/deeplab_v3/float32/1/deeplab_v3.tflite',
+  selfie_multiclass:
+    'https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_multiclass_256x256/float32/latest/selfie_multiclass_256x256.tflite',
+};
 
 interface SegmentRequest {
   id: number;
@@ -25,9 +27,23 @@ const workerSelf = self as unknown as {
   postMessage: (message: unknown, transfer?: Transferable[]) => void;
   onmessage: ((ev: MessageEvent<SegmentRequest>) => void) | null;
   caches?: CacheStorage;
-  fetch: typeof fetch;
-  crossOriginIsolated?: boolean;
+  location: Location;
+  importScripts?: () => never;
 };
+
+let wasmFilesetPromise: ReturnType<typeof FilesetResolver.forVisionTasks> | null = null;
+const modelBufferCache = new Map<EnginePreference, Uint8Array>();
+const segmenterCache = new Map<string, Promise<ImageSegmenter>>();
+
+function ensureModuleWorkerCompatibility(): void {
+  // In ES module workers (`type: 'module'`), importScripts is undefined.
+  // MediaPipe's internal loader checks `typeof importScripts === 'function'` before falling back to `await import(...)`.
+  if (typeof workerSelf.importScripts !== 'function') {
+    workerSelf.importScripts = () => {
+      throw new TypeError('Module worker uses dynamic ES module import');
+    };
+  }
+}
 
 function openIdb(): Promise<IDBDatabase | null> {
   if (typeof indexedDB === 'undefined') return Promise.resolve(null);
@@ -48,14 +64,14 @@ function openIdb(): Promise<IDBDatabase | null> {
   });
 }
 
-async function idbGet(url: string): Promise<{ buffer: ArrayBuffer; type: string } | null> {
+async function idbGet(url: string): Promise<ArrayBuffer | null> {
   const db = await openIdb();
   if (!db) return null;
   return new Promise((resolve) => {
     try {
       const tx = db.transaction(IDB_STORE, 'readonly');
       const req = tx.objectStore(IDB_STORE).get(url);
-      req.onsuccess = () => resolve((req.result as { buffer: ArrayBuffer; type: string }) ?? null);
+      req.onsuccess = () => resolve((req.result as ArrayBuffer) ?? null);
       req.onerror = () => resolve(null);
     } catch {
       resolve(null);
@@ -63,233 +79,349 @@ async function idbGet(url: string): Promise<{ buffer: ArrayBuffer; type: string 
   });
 }
 
-async function idbPut(url: string, buffer: ArrayBuffer, type: string): Promise<void> {
+async function idbPut(url: string, buffer: ArrayBuffer): Promise<void> {
   const db = await openIdb();
   if (!db) return;
   try {
     const tx = db.transaction(IDB_STORE, 'readwrite');
-    tx.objectStore(IDB_STORE).put({ buffer, type }, url);
+    tx.objectStore(IDB_STORE).put(buffer, url);
   } catch {
-    // Ignore quota errors
+    // Ignore storage quota errors
   }
 }
 
-/**
- * Installs persistent CacheStorage + IndexedDB caching for ONNX/WASM model assets inside the worker.
- */
-function installWorkerModelCache(): void {
-  if (cacheInstalled) return;
-  cacheInstalled = true;
+async function fetchModelBufferCached(
+  model: EnginePreference,
+  onProgress?: (percent: number, label: string) => void
+): Promise<Uint8Array> {
+  const mem = modelBufferCache.get(model);
+  if (mem) return mem;
 
-  try {
-    const desc = Object.getOwnPropertyDescriptor(workerSelf, 'fetch');
-    if (desc && desc.configurable === false && !desc.writable) {
-      return;
+  const url = MODEL_URLS[model];
+
+  // 1. Check CacheStorage
+  if (workerSelf.caches) {
+    try {
+      const cache = await workerSelf.caches.open(MODEL_CACHE_NAME);
+      const cached = await cache.match(url);
+      if (cached) {
+        const buf = new Uint8Array(await cached.arrayBuffer());
+        modelBufferCache.set(model, buf);
+        return buf;
+      }
+    } catch {
+      // Fall through to IndexedDB / network
     }
+  }
 
-    const originalFetch = workerSelf.fetch.bind(workerSelf);
-    const cachedFetch: typeof fetch = async (
-      input: RequestInfo | URL,
-      init?: RequestInit
-    ): Promise<Response> => {
-      const urlStr =
-        typeof input === 'string'
-          ? input
-          : input instanceof URL
-            ? input.toString()
-            : input.url;
+  // 2. Check IndexedDB
+  const idbBuf = await idbGet(url);
+  if (idbBuf && idbBuf.byteLength > 0) {
+    const buf = new Uint8Array(idbBuf);
+    modelBufferCache.set(model, buf);
+    return buf;
+  }
 
-      const isModelAsset =
-        urlStr.includes('staticimgly.com') ||
-        urlStr.includes('background-removal-data') ||
-        urlStr.includes('onnxruntime');
+  // 3. Download once from Google Cloud Storage CDN & cache permanently
+  onProgress?.(20, `Downloading MediaPipe AI (${model})...`);
+  const resp = await fetch(url, { mode: 'cors', cache: 'force-cache' });
+  if (!resp.ok) {
+    throw new Error(`Failed to fetch MediaPipe model (${resp.status}).`);
+  }
 
-      if (!isModelAsset) {
-        return originalFetch(input, init);
-      }
+  if (workerSelf.caches) {
+    try {
+      const cache = await workerSelf.caches.open(MODEL_CACHE_NAME);
+      await cache.put(url, resp.clone());
+    } catch {
+      // Ignore cache write errors
+    }
+  }
 
-      try {
-        if (workerSelf.caches) {
-          const cache = await workerSelf.caches.open(MODEL_CACHE_NAME);
-          const cached = await cache.match(urlStr);
-          if (cached) {
-            return cached.clone();
-          }
-          const networkResp = await originalFetch(input, init);
-          if (networkResp.ok) {
-            cache.put(urlStr, networkResp.clone()).catch(() => undefined);
-          }
-          return networkResp;
-        }
+  const arrBuf = await resp.arrayBuffer();
+  void idbPut(url, arrBuf);
 
-        // IndexedDB fallback when CacheStorage is unavailable
-        const stored = await idbGet(urlStr);
-        if (stored) {
-          return new Response(stored.buffer, {
-            status: 200,
-            headers: { 'Content-Type': stored.type || 'application/octet-stream' },
-          });
-        }
-        const networkResp = await originalFetch(input, init);
-        if (networkResp.ok) {
-          const copy = networkResp.clone();
-          copy
-            .arrayBuffer()
-            .then((buf) => idbPut(urlStr, buf, copy.headers.get('content-type') || 'application/octet-stream'))
-            .catch(() => undefined);
-        }
-        return networkResp;
-      } catch {
-        return originalFetch(input, init);
-      }
+  const bytes = new Uint8Array(arrBuf);
+  modelBufferCache.set(model, bytes);
+  return bytes;
+}
+
+async function getWasmFileset() {
+  ensureModuleWorkerCompatibility();
+  if (!wasmFilesetPromise) {
+    const base = `${workerSelf.location.origin}/mediapipe-wasm`;
+    wasmFilesetPromise = FilesetResolver.forVisionTasks(base, true).catch((err) => {
+      wasmFilesetPromise = null;
+      throw err;
+    });
+  }
+  return wasmFilesetPromise;
+}
+
+async function getSegmenter(
+  model: EnginePreference,
+  onProgress?: (percent: number, label: string) => void
+): Promise<ImageSegmenter> {
+  const existing = segmenterCache.get(model);
+  if (existing) return existing;
+
+  const loader = (async () => {
+    const [fileset, modelBytes] = await Promise.all([
+      getWasmFileset(),
+      fetchModelBufferCached(model, onProgress),
+    ]);
+
+    onProgress?.(48, 'Initializing MediaPipe Neural Segmenter...');
+
+    const createWithDelegate = async (delegate: 'GPU' | 'CPU'): Promise<ImageSegmenter> => {
+      const workerCanvas =
+        typeof OffscreenCanvas !== 'undefined' ? new OffscreenCanvas(1, 1) : undefined;
+      return ImageSegmenter.createFromOptions(fileset, {
+        baseOptions: {
+          // Pass a fresh Uint8Array copy so Emscripten never consumes the cached buffer
+          modelAssetBuffer: new Uint8Array(modelBytes),
+          delegate,
+        },
+        canvas: workerCanvas,
+        runningMode: 'IMAGE',
+        outputConfidenceMasks: true,
+        outputCategoryMask: false,
+      });
     };
 
-    Object.defineProperty(workerSelf, 'fetch', {
-      value: cachedFetch,
-      writable: true,
-      configurable: true,
-    });
-  } catch {
-    // Host restricts fetch override; fetchArgs force-cache still applies
-  }
+    try {
+      return await createWithDelegate('GPU');
+    } catch {
+      return await createWithDelegate('CPU');
+    }
+  })().catch((err) => {
+    segmenterCache.delete(model);
+    throw err;
+  });
+
+  segmenterCache.set(model, loader);
+  return loader;
 }
 
 /**
- * Sets numThreads = 1 when SharedArrayBuffer / crossOriginIsolated is absent (e.g. Vercel),
- * preventing ONNX Runtime from stalling on blocked WASM pthread workers.
+ * Runs a single MediaPipe ImageSegmenter pass on an OffscreenCanvas/ImageData and returns
+ * raw smooth foreground probabilities [0..255] mapped from background confidence (1 - class0).
  */
-async function configureOrtThreads(): Promise<void> {
-  if (ortConfigured) return;
-  ortConfigured = true;
-  try {
-    const ortMod = await import('onnxruntime-web');
-    const ort = ortMod.default ?? ortMod;
-    if (ort?.env?.wasm) {
-      const canMultiThread =
-        typeof SharedArrayBuffer !== 'undefined' && Boolean(workerSelf.crossOriginIsolated);
-      ort.env.wasm.numThreads = canMultiThread
-        ? Math.min(4, navigator.hardwareConcurrency || 2)
-        : 1;
+async function runMediaPipeMask(
+  model: EnginePreference,
+  source: OffscreenCanvas | ImageData,
+  width: number,
+  height: number,
+  onProgress?: (percent: number, label: string) => void
+): Promise<{ rawAlpha: Uint8ClampedArray; fgCoverage: number }> {
+  const segmenter = await getSegmenter(model, onProgress);
+  onProgress?.(68, `Segmenting subject (${model})...`);
+
+  return new Promise((resolve, reject) => {
+    try {
+      segmenter.segment(source, (result) => {
+        try {
+          const confMasks = result.confidenceMasks;
+          if (!confMasks || confMasks.length === 0) {
+            reject(new Error('MediaPipe returned no confidence masks.'));
+            return;
+          }
+
+          // Class 0 is ALWAYS background in both DeepLab v3 and Selfie Multiclass
+          const bgMask = confMasks[0];
+          const maskW = bgMask.width;
+          const maskH = bgMask.height;
+          const bgFloats = bgMask.getAsFloat32Array();
+          const maskLen = maskW * maskH;
+
+          const maskAlpha = new Uint8ClampedArray(maskLen);
+          let fgPixels = 0;
+
+          // Map smooth softmax foreground probability (1 - bgProb) cleanly to [0..255]
+          const lowCut = 0.16;
+          const highCut = 0.62;
+          const span = highCut - lowCut;
+
+          for (let i = 0; i < maskLen; i++) {
+            const fgProb = 1.0 - bgFloats[i];
+            if (fgProb <= lowCut) {
+              maskAlpha[i] = 0;
+            } else if (fgProb >= highCut) {
+              maskAlpha[i] = 255;
+              fgPixels++;
+            } else {
+              const t = (fgProb - lowCut) / span;
+              const smooth = t * t * (3 - 2 * t);
+              const val = Math.round(smooth * 255);
+              maskAlpha[i] = val;
+              if (val >= 128) fgPixels++;
+            }
+          }
+
+          const resized =
+            maskW === width && maskH === height
+              ? maskAlpha
+              : upscaleMaskBilinear(maskAlpha, maskW, maskH, width, height);
+
+          resolve({
+            rawAlpha: resized,
+            fgCoverage: maskLen > 0 ? fgPixels / maskLen : 0,
+          });
+        } finally {
+          result.close();
+        }
+      });
+    } catch (err) {
+      reject(err instanceof Error ? err : new Error('MediaPipe inference failed.'));
     }
-  } catch {
-    // Ignore if unavailable
+  });
+}
+
+function dilateBinaryOrSoft(
+  mask: Uint8ClampedArray,
+  width: number,
+  height: number,
+  radius: number
+): Uint8ClampedArray {
+  const temp = new Uint8ClampedArray(mask.length);
+  const out = new Uint8ClampedArray(mask.length);
+
+  for (let y = 0; y < height; y++) {
+    const row = y * width;
+    for (let x = 0; x < width; x++) {
+      let maxV = 0;
+      const x0 = Math.max(0, x - radius);
+      const x1 = Math.min(width - 1, x + radius);
+      for (let kx = x0; kx <= x1; kx++) {
+        const v = mask[row + kx];
+        if (v > maxV) maxV = v;
+        if (maxV === 255) break;
+      }
+      temp[row + x] = maxV;
+    }
   }
+
+  for (let y = 0; y < height; y++) {
+    const y0 = Math.max(0, y - radius);
+    const y1 = Math.min(height - 1, y + radius);
+    for (let x = 0; x < width; x++) {
+      let maxV = 0;
+      for (let ky = y0; ky <= y1; ky++) {
+        const v = temp[ky * width + x];
+        if (v > maxV) maxV = v;
+        if (maxV === 255) break;
+      }
+      out[y * width + x] = maxV;
+    }
+  }
+  return out;
 }
 
-function warmupInWorker(model: EnginePreference): void {
-  if (preloadPromise) return;
-  preloadPromise = configureOrtThreads()
-    .then(() =>
-      preload({
-        model,
-        device: 'cpu',
-        proxyToWorker: false,
-        fetchArgs: { cache: 'force-cache' },
-      })
-    )
-    .then(() => {
-      modelReady = true;
-    })
-    .catch(() => {
-      preloadPromise = null;
-    });
+function erodeBinaryOrSoft(
+  mask: Uint8ClampedArray,
+  width: number,
+  height: number,
+  radius: number
+): Uint8ClampedArray {
+  const temp = new Uint8ClampedArray(mask.length);
+  const out = new Uint8ClampedArray(mask.length);
+
+  for (let y = 0; y < height; y++) {
+    const row = y * width;
+    for (let x = 0; x < width; x++) {
+      let minV = 255;
+      const x0 = Math.max(0, x - radius);
+      const x1 = Math.min(width - 1, x + radius);
+      for (let kx = x0; kx <= x1; kx++) {
+        const v = mask[row + kx];
+        if (v < minV) minV = v;
+        if (minV === 0) break;
+      }
+      temp[row + x] = minV;
+    }
+  }
+
+  for (let y = 0; y < height; y++) {
+    const y0 = Math.max(0, y - radius);
+    const y1 = Math.min(height - 1, y + radius);
+    for (let x = 0; x < width; x++) {
+      let minV = 255;
+      for (let ky = y0; ky <= y1; ky++) {
+        const v = temp[ky * width + x];
+        if (v < minV) minV = v;
+        if (minV === 0) break;
+      }
+      out[y * width + x] = minV;
+    }
+  }
+  return out;
 }
 
-function refineAlphaIntegrity(
+/**
+ * Targeted 1.5px Gaussian boundary smoothing that softens outer contours
+ * without eroding solid interior foreground cores.
+ */
+function applyBoundaryFeather15px(
   mask: Uint8ClampedArray,
   width: number,
   height: number
 ): Uint8ClampedArray {
+  // 5-tap separable Gaussian approximation for sigma ~ 1.15 (~1.5px effective edge feather)
+  const k = [0.06136, 0.24477, 0.38774, 0.24477, 0.06136];
   const total = width * height;
+  const temp = new Float32Array(total);
   const out = new Uint8ClampedArray(mask);
 
-  for (let i = 0; i < total; i++) {
-    const a = out[i];
-    if (a >= 236) out[i] = 255;
-    else if (a <= 10) out[i] = 0;
-  }
-
-  const visited = new Uint8Array(total);
-  const queue = new Int32Array(total);
-  let head = 0;
-  let tail = 0;
-
-  const trySeed = (idx: number) => {
-    if (!visited[idx] && out[idx] < 128) {
-      visited[idx] = 1;
-      queue[tail++] = idx;
-    }
-  };
-
-  for (let x = 0; x < width; x++) {
-    trySeed(x);
-    trySeed((height - 1) * width + x);
-  }
   for (let y = 0; y < height; y++) {
-    trySeed(y * width);
-    trySeed(y * width + width - 1);
-  }
-
-  while (head < tail) {
-    const idx = queue[head++];
-    const x = idx % width;
-    const y = (idx - x) / width;
-
-    if (x > 0 && !visited[idx - 1] && out[idx - 1] < 128) {
-      visited[idx - 1] = 1;
-      queue[tail++] = idx - 1;
-    }
-    if (x < width - 1 && !visited[idx + 1] && out[idx + 1] < 128) {
-      visited[idx + 1] = 1;
-      queue[tail++] = idx + 1;
-    }
-    if (y > 0 && !visited[idx - width] && out[idx - width] < 128) {
-      visited[idx - width] = 1;
-      queue[tail++] = idx - width;
-    }
-    if (y < height - 1 && !visited[idx + width] && out[idx + width] < 128) {
-      visited[idx + width] = 1;
-      queue[tail++] = idx + width;
+    const row = y * width;
+    for (let x = 0; x < width; x++) {
+      const c = mask[row + x];
+      if (
+        (c === 0 || c === 255) &&
+        x >= 2 &&
+        x < width - 2 &&
+        mask[row + x - 2] === c &&
+        mask[row + x - 1] === c &&
+        mask[row + x + 1] === c &&
+        mask[row + x + 2] === c
+      ) {
+        temp[row + x] = c;
+        continue;
+      }
+      let sum = 0;
+      for (let d = -2; d <= 2; d++) {
+        const sx = Math.min(width - 1, Math.max(0, x + d));
+        sum += mask[row + sx] * k[d + 2];
+      }
+      temp[row + x] = sum;
     }
   }
 
-  const maxPinholeArea = Math.max(64, Math.floor(total * 0.0035));
-  const compQueue = new Int32Array(total);
-
-  for (let i = 0; i < total; i++) {
-    if (visited[i] || out[i] >= 128) continue;
-
-    let cHead = 0;
-    let cTail = 0;
-    visited[i] = 1;
-    compQueue[cTail++] = i;
-
-    while (cHead < cTail) {
-      const idx = compQueue[cHead++];
-      const x = idx % width;
-      const y = (idx - x) / width;
-
-      if (x > 0 && !visited[idx - 1] && out[idx - 1] < 128) {
-        visited[idx - 1] = 1;
-        compQueue[cTail++] = idx - 1;
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const idx = y * width + x;
+      const orig = mask[idx];
+      if (
+        (orig === 0 || orig === 255) &&
+        y >= 2 &&
+        y < height - 2 &&
+        temp[(y - 2) * width + x] === orig &&
+        temp[(y - 1) * width + x] === orig &&
+        temp[(y + 1) * width + x] === orig &&
+        temp[(y + 2) * width + x] === orig
+      ) {
+        out[idx] = orig;
+        continue;
       }
-      if (x < width - 1 && !visited[idx + 1] && out[idx + 1] < 128) {
-        visited[idx + 1] = 1;
-        compQueue[cTail++] = idx + 1;
+      let sum = 0;
+      for (let d = -2; d <= 2; d++) {
+        const sy = Math.min(height - 1, Math.max(0, y + d));
+        sum += temp[sy * width + x] * k[d + 2];
       }
-      if (y > 0 && !visited[idx - width] && out[idx - width] < 128) {
-        visited[idx - width] = 1;
-        compQueue[cTail++] = idx - width;
-      }
-      if (y < height - 1 && !visited[idx + width] && out[idx + width] < 128) {
-        visited[idx + width] = 1;
-        compQueue[cTail++] = idx + width;
-      }
-    }
-
-    if (cTail <= maxPinholeArea) {
-      for (let k = 0; k < cTail; k++) {
-        out[compQueue[k]] = 255;
+      if (orig >= 248) {
+        out[idx] = Math.round(Math.max(orig * 0.72 + sum * 0.28, sum));
+      } else {
+        out[idx] = Math.min(255, Math.max(0, Math.round(sum)));
       }
     }
   }
@@ -297,140 +429,192 @@ function refineAlphaIntegrity(
   return out;
 }
 
-function fastLocalEdgeAwareMask(
-  data: Uint8ClampedArray,
+/**
+ * Studio-Grade Post-Processing Pipeline:
+ * 1) Morphological Closing (Dilate -> Erode) to bridge small interior gaps inside soil/objects
+ * 2) Interior Hole Filling via border-seeded BFS (100% solid enclosed subjects)
+ * 3) Disconnected Floating Speck Removal (discards foreground islands < 1% of image area)
+ * 4) 1.5px Smooth Boundary Alpha Matting
+ */
+function postProcessNeuralMask(
+  rawMask: Uint8ClampedArray,
   width: number,
-  height: number,
-  tolerance = 34
+  height: number
 ): Uint8ClampedArray {
   const total = width * height;
-  const alphaMask = new Uint8ClampedArray(total).fill(255);
+  if (total === 0) return rawMask;
 
-  let transparentCount = 0;
+  // Step 1: Morphological closing (radius = 2) on foreground region while keeping soft outer feathering
+  const dilated = dilateBinaryOrSoft(rawMask, width, height, 2);
+  const closed = erodeBinaryOrSoft(dilated, width, height, 2);
+  const out = new Uint8ClampedArray(total);
   for (let i = 0; i < total; i++) {
-    if (data[i * 4 + 3] < 20) transparentCount++;
-  }
-  if (transparentCount > total * 0.08) {
-    for (let i = 0; i < total; i++) {
-      alphaMask[i] = data[i * 4 + 3];
-    }
-    return alphaMask;
+    // Only fill interior gaps gained from closing; never expand outer halo past small bridges
+    out[i] = rawMask[i] >= 240 ? 255 : rawMask[i] <= 10 && closed[i] < 128 ? 0 : Math.max(rawMask[i], closed[i] >= 180 ? 255 : rawMask[i]);
   }
 
-  const samples: Array<[number, number, number]> = [];
-  const stepX = Math.max(1, Math.floor(width / 36));
-  const stepY = Math.max(1, Math.floor(height / 36));
-
-  for (let x = 0; x < width; x += stepX) {
-    const topIdx = x * 4;
-    const botIdx = ((height - 1) * width + x) * 4;
-    samples.push([data[topIdx], data[topIdx + 1], data[topIdx + 2]]);
-    samples.push([data[botIdx], data[botIdx + 1], data[botIdx + 2]]);
-  }
-  for (let y = 0; y < height; y += stepY) {
-    const leftIdx = y * width * 4;
-    const rightIdx = (y * width + width - 1) * 4;
-    samples.push([data[leftIdx], data[leftIdx + 1], data[leftIdx + 2]]);
-    samples.push([data[rightIdx], data[rightIdx + 1], data[rightIdx + 2]]);
-  }
-
-  const palette: Array<[number, number, number]> = [];
-  for (const s of samples) {
-    if (!palette.some((p) => Math.hypot(s[0] - p[0], s[1] - p[1], s[2] - p[2]) < 20)) {
-      palette.push(s);
-      if (palette.length >= 20) break;
-    }
-  }
-
-  const minColorDist = (r: number, g: number, b: number): number => {
-    let best = 999;
-    for (let i = 0; i < palette.length; i++) {
-      const p = palette[i];
-      const d = Math.hypot(r - p[0], g - p[1], b - p[2]);
-      if (d < best) best = d;
-    }
-    return best;
-  };
-
-  const visited = new Uint8Array(total);
-  const bgMask = new Uint8Array(total);
+  // Step 2: Fill interior enclosed holes via border-seeded BFS
+  const bgVisited = new Uint8Array(total);
   const queue = new Int32Array(total);
   let head = 0;
   let tail = 0;
 
-  const tryEnqueue = (idx: number) => {
-    if (visited[idx]) return;
-    visited[idx] = 1;
-    const p = idx * 4;
-    if (data[p + 3] < 25 || minColorDist(data[p], data[p + 1], data[p + 2]) <= tolerance) {
-      bgMask[idx] = 1;
+  const seedBg = (idx: number) => {
+    if (!bgVisited[idx] && out[idx] < 128) {
+      bgVisited[idx] = 1;
       queue[tail++] = idx;
     }
   };
 
   for (let x = 0; x < width; x++) {
-    tryEnqueue(x);
-    tryEnqueue((height - 1) * width + x);
+    seedBg(x);
+    seedBg((height - 1) * width + x);
   }
   for (let y = 0; y < height; y++) {
-    tryEnqueue(y * width);
-    tryEnqueue(y * width + width - 1);
+    seedBg(y * width);
+    seedBg(y * width + width - 1);
   }
 
   while (head < tail) {
     const idx = queue[head++];
     const x = idx % width;
     const y = (idx - x) / width;
-    const pCur = idx * 4;
-    const cr = data[pCur];
-    const cg = data[pCur + 1];
-    const cb = data[pCur + 2];
 
-    const checkNeighbor = (nIdx: number) => {
-      if (visited[nIdx]) return;
-      const p = nIdx * 4;
-      if (data[p + 3] < 25) {
-        visited[nIdx] = 1;
-        bgMask[nIdx] = 1;
-        queue[tail++] = nIdx;
-        return;
-      }
-      const distPalette = minColorDist(data[p], data[p + 1], data[p + 2]);
-      const distLocal = Math.hypot(data[p] - cr, data[p + 1] - cg, data[p + 2] - cb);
-      if (distPalette <= tolerance || (distPalette <= tolerance * 1.45 && distLocal <= 14)) {
-        visited[nIdx] = 1;
-        bgMask[nIdx] = 1;
-        queue[tail++] = nIdx;
-      }
-    };
-
-    if (x > 0) checkNeighbor(idx - 1);
-    if (x < width - 1) checkNeighbor(idx + 1);
-    if (y > 0) checkNeighbor(idx - width);
-    if (y < height - 1) checkNeighbor(idx + width);
+    if (x > 0 && !bgVisited[idx - 1] && out[idx - 1] < 128) {
+      bgVisited[idx - 1] = 1;
+      queue[tail++] = idx - 1;
+    }
+    if (x < width - 1 && !bgVisited[idx + 1] && out[idx + 1] < 128) {
+      bgVisited[idx + 1] = 1;
+      queue[tail++] = idx + 1;
+    }
+    if (y > 0 && !bgVisited[idx - width] && out[idx - width] < 128) {
+      bgVisited[idx - width] = 1;
+      queue[tail++] = idx - width;
+    }
+    if (y < height - 1 && !bgVisited[idx + width] && out[idx + width] < 128) {
+      bgVisited[idx + width] = 1;
+      queue[tail++] = idx + width;
+    }
   }
 
+  // Fill enclosed holes (any background pocket not connected to outer edge, up to 8% of image area)
+  const maxHoleFillArea = Math.max(128, Math.floor(total * 0.08));
+  const holeQueue = new Int32Array(total);
+
   for (let i = 0; i < total; i++) {
-    if (bgMask[i]) {
-      alphaMask[i] = 0;
-    } else {
-      const x = i % width;
-      const y = (i - x) / width;
-      let bgNeighbors = 0;
-      if (x > 0 && bgMask[i - 1]) bgNeighbors++;
-      if (x < width - 1 && bgMask[i + 1]) bgNeighbors++;
-      if (y > 0 && bgMask[i - width]) bgNeighbors++;
-      if (y < height - 1 && bgMask[i + width]) bgNeighbors++;
-      if (bgNeighbors > 0) {
-        const p = i * 4;
-        const dist = minColorDist(data[p], data[p + 1], data[p + 2]);
-        const ratio = Math.min(1, Math.max(0, (dist - tolerance * 0.55) / (tolerance * 0.85)));
-        alphaMask[i] = Math.round(ratio * 240);
+    if (bgVisited[i] || out[i] >= 128) continue;
+
+    let hHead = 0;
+    let hTail = 0;
+    bgVisited[i] = 1;
+    holeQueue[hTail++] = i;
+
+    while (hHead < hTail) {
+      const idx = holeQueue[hHead++];
+      const x = idx % width;
+      const y = (idx - x) / width;
+
+      if (x > 0 && !bgVisited[idx - 1] && out[idx - 1] < 128) {
+        bgVisited[idx - 1] = 1;
+        holeQueue[hTail++] = idx - 1;
+      }
+      if (x < width - 1 && !bgVisited[idx + 1] && out[idx + 1] < 128) {
+        bgVisited[idx + 1] = 1;
+        holeQueue[hTail++] = idx + 1;
+      }
+      if (y > 0 && !bgVisited[idx - width] && out[idx - width] < 128) {
+        bgVisited[idx - width] = 1;
+        holeQueue[hTail++] = idx - width;
+      }
+      if (y < height - 1 && !bgVisited[idx + width] && out[idx + width] < 128) {
+        bgVisited[idx + width] = 1;
+        holeQueue[hTail++] = idx + width;
+      }
+    }
+
+    if (hTail <= maxHoleFillArea) {
+      for (let k = 0; k < hTail; k++) {
+        out[holeQueue[k]] = 255;
       }
     }
   }
 
-  return alphaMask;
+  // Step 3: Remove disconnected floating specks (< 1% of image area) while keeping primary components
+  const fgVisited = new Uint8Array(total);
+  const compQueue = new Int32Array(total);
+  const components: Array<{ pixels: Int32Array }> = [];
+  let maxCompSize = 0;
+  let maxCompIdx = -1;
+
+  for (let i = 0; i < total; i++) {
+    if (fgVisited[i] || out[i] < 96) continue;
+
+    let cHead = 0;
+    let cTail = 0;
+    fgVisited[i] = 1;
+    compQueue[cTail++] = i;
+
+    while (cHead < cTail) {
+      const idx = compQueue[cHead++];
+      const x = idx % width;
+      const y = (idx - x) / width;
+
+      if (x > 0 && !fgVisited[idx - 1] && out[idx - 1] >= 96) {
+        fgVisited[idx - 1] = 1;
+        compQueue[cTail++] = idx - 1;
+      }
+      if (x < width - 1 && !fgVisited[idx + 1] && out[idx + 1] >= 96) {
+        fgVisited[idx + 1] = 1;
+        compQueue[cTail++] = idx + 1;
+      }
+      if (y > 0 && !fgVisited[idx - width] && out[idx - width] >= 96) {
+        fgVisited[idx - width] = 1;
+        compQueue[cTail++] = idx - width;
+      }
+      if (y < height - 1 && !fgVisited[idx + width] && out[idx + width] >= 96) {
+        fgVisited[idx + width] = 1;
+        compQueue[cTail++] = idx + width;
+      }
+    }
+
+    const pixels = compQueue.slice(0, cTail);
+    const compIdx = components.length;
+    components.push({ pixels });
+    if (cTail > maxCompSize) {
+      maxCompSize = cTail;
+      maxCompIdx = compIdx;
+    }
+  }
+
+  const minIslandArea = Math.max(32, Math.floor(total * 0.01));
+  for (let c = 0; c < components.length; c++) {
+    const comp = components[c];
+    if (c !== maxCompIdx && comp.pixels.length < minIslandArea) {
+      for (let k = 0; k < comp.pixels.length; k++) {
+        out[comp.pixels[k]] = 0;
+      }
+    }
+  }
+
+  // Zero out isolated tiny semi-transparent halos that didn't belong to any retained foreground island
+  for (let i = 0; i < total; i++) {
+    if (out[i] > 0 && out[i] < 96) {
+      const x = i % width;
+      const y = (i - x) / width;
+      const nearSolid =
+        (x > 0 && out[i - 1] >= 96) ||
+        (x < width - 1 && out[i + 1] >= 96) ||
+        (y > 0 && out[i - width] >= 96) ||
+        (y < height - 1 && out[i + width] >= 96);
+      if (!nearSolid) {
+        out[i] = 0;
+      }
+    }
+  }
+
+  // Step 4: Smooth 1.5px boundary feathering
+  return applyBoundaryFeather15px(out, width, height);
 }
 
 function upscaleMaskBilinear(
@@ -475,7 +659,6 @@ function upscaleMaskBilinear(
     }
   }
 
-  // Pure math bilinear upscaling fallback
   const fullMask = new Uint8ClampedArray(fullW * fullH);
   const scaleX = workW / fullW;
   const scaleY = workH / fullH;
@@ -508,13 +691,7 @@ async function handleSegmentRequest(req: SegmentRequest): Promise<void> {
     workerSelf.postMessage({ id, type: 'progress', percent, label });
   };
 
-  installWorkerModelCache();
-  await configureOrtThreads();
-
-  postProgress(
-    15,
-    modelReady ? 'Segmenting subject with Neural AI...' : `Loading Neural AI (${model})...`
-  );
+  postProgress(12, `Preparing MediaPipe AI (${model})...`);
 
   const fullData = new Uint8ClampedArray(rgbaBuffer);
   const maxSide = Math.max(width, height);
@@ -522,9 +699,7 @@ async function handleSegmentRequest(req: SegmentRequest): Promise<void> {
   const workWidth = Math.max(1, Math.round(width * scale));
   const workHeight = Math.max(1, Math.round(height * scale));
 
-  let workImageDataBytes: Uint8ClampedArray;
-  let inputBlob: Blob | null = null;
-
+  let inferenceSource: OffscreenCanvas | ImageData;
   if (typeof OffscreenCanvas !== 'undefined') {
     const fullCanvas = new OffscreenCanvas(width, height);
     const fCtx = fullCanvas.getContext('2d', { willReadFrequently: true });
@@ -534,8 +709,7 @@ async function handleSegmentRequest(req: SegmentRequest): Promise<void> {
       fCtx.putImageData(imgData, 0, 0);
 
       if (workWidth === width && workHeight === height) {
-        workImageDataBytes = fullData;
-        inputBlob = await fullCanvas.convertToBlob({ type: 'image/png' });
+        inferenceSource = fullCanvas;
       } else {
         const workCanvas = new OffscreenCanvas(workWidth, workHeight);
         const wCtx = workCanvas.getContext('2d', { willReadFrequently: true });
@@ -543,106 +717,66 @@ async function handleSegmentRequest(req: SegmentRequest): Promise<void> {
           wCtx.imageSmoothingEnabled = true;
           wCtx.imageSmoothingQuality = 'high';
           wCtx.drawImage(fullCanvas, 0, 0, workWidth, workHeight);
-          workImageDataBytes = wCtx.getImageData(0, 0, workWidth, workHeight).data;
-          inputBlob = await workCanvas.convertToBlob({ type: 'image/png' });
+          inferenceSource = workCanvas;
         } else {
-          workImageDataBytes = fullData;
+          inferenceSource = fullCanvas;
         }
       }
     } else {
-      workImageDataBytes = fullData;
+      inferenceSource = new ImageData(fullData, width, height);
     }
   } else {
-    workImageDataBytes = fullData;
+    inferenceSource = new ImageData(fullData, width, height);
   }
 
-  let workMask: Uint8ClampedArray | null = null;
-  let modelUsedLabel: string = model;
+  let activeModel: EnginePreference = model;
+  const runWithTimeout = async () => {
+    let primary = await runMediaPipeMask(
+      activeModel,
+      inferenceSource,
+      workWidth,
+      workHeight,
+      postProgress
+    );
 
-  if (inputBlob) {
-    const runNeural = async (device: 'gpu' | 'cpu'): Promise<Blob> => {
-      return removeBackground(inputBlob as Blob, {
-        model,
-        device,
-        proxyToWorker: false,
-        fetchArgs: { cache: 'force-cache' },
-        output: { format: 'image/png', quality: 1 },
-        progress: (key: string, current: number, total: number) => {
-          const ratio = total > 0 ? Math.min(1, current / total) : 0.5;
-          const pct = Math.round(18 + ratio * 68);
-          const label = key.includes('fetch')
-            ? `Caching Neural AI (${Math.round(ratio * 100)}%)...`
-            : `Segmenting subject (${Math.round(ratio * 100)}%)...`;
-          postProgress(pct, label);
-        },
-      });
-    };
-
-    try {
-      const hasGpuAdapter = await (async () => {
-        try {
-          const nav = navigator as unknown as {
-            gpu?: { requestAdapter?: () => Promise<unknown | null> };
-          };
-          if (!nav.gpu?.requestAdapter) return false;
-          const adapter = await nav.gpu.requestAdapter();
-          return Boolean(adapter);
-        } catch {
-          return false;
-        }
-      })();
-
-      const inferencePromise = (async () => {
-        if (hasGpuAdapter && model !== 'isnet_quint8') {
-          try {
-            return await runNeural('gpu');
-          } catch {
-            return await runNeural('cpu');
-          }
-        }
-        return await runNeural('cpu');
-      })();
-
-      const timeoutPromise = new Promise<never>((_, reject) => {
-        setTimeout(() => reject(new Error('Neural initialization timeout')), timeoutMs);
-      });
-
-      const resultBlob = await Promise.race([inferencePromise, timeoutPromise]);
-      modelReady = true;
-
-      if (typeof createImageBitmap !== 'undefined' && typeof OffscreenCanvas !== 'undefined') {
-        const bitmap = await createImageBitmap(resultBlob);
-        try {
-          const outCanvas = new OffscreenCanvas(workWidth, workHeight);
-          const outCtx = outCanvas.getContext('2d', { willReadFrequently: true });
-          if (outCtx) {
-            outCtx.drawImage(bitmap, 0, 0, workWidth, workHeight);
-            const outData = outCtx.getImageData(0, 0, workWidth, workHeight).data;
-            const rawMask = new Uint8ClampedArray(workWidth * workHeight);
-            for (let i = 0; i < rawMask.length; i++) {
-              rawMask[i] = outData[i * 4 + 3];
-            }
-            workMask = refineAlphaIntegrity(rawMask, workWidth, workHeight);
-          }
-        } finally {
-          bitmap.close();
-        }
+    // If general DeepLab v3 finds nearly empty foreground (e.g. tight close-up selfie), cross-check with Selfie Multiclass
+    if (activeModel === 'deeplab_v3' && primary.fgCoverage < 0.015) {
+      postProgress(74, 'Checking portrait segmentation precision...');
+      const selfie = await runMediaPipeMask(
+        'selfie_multiclass',
+        inferenceSource,
+        workWidth,
+        workHeight,
+        postProgress
+      );
+      if (selfie.fgCoverage > primary.fgCoverage && selfie.fgCoverage > 0.02) {
+        primary = selfie;
+        activeModel = 'selfie_multiclass';
       }
-    } catch {
-      warmupInWorker(model);
-      postProgress(82, 'Applying instant local edge-aware cutout...');
-      workMask = fastLocalEdgeAwareMask(workImageDataBytes, workWidth, workHeight, 34);
-      modelUsedLabel = `${model} (fast fallback)`;
     }
-  }
 
-  if (!workMask) {
-    workMask = fastLocalEdgeAwareMask(workImageDataBytes, workWidth, workHeight, 34);
-    modelUsedLabel = `${model} (fast fallback)`;
-  }
+    return primary.rawAlpha;
+  };
 
-  postProgress(94, 'Upscaling Full-HD mask & defringing edges...');
-  const fullAlphaMask = upscaleMaskBilinear(workMask, workWidth, workHeight, width, height);
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    setTimeout(
+      () =>
+        reject(
+          new Error(
+            'MediaPipe AI took too long to initialize. Please check your connection and try again.'
+          )
+        ),
+      Math.max(8000, timeoutMs)
+    );
+  });
+
+  const rawMask = await Promise.race([runWithTimeout(), timeoutPromise]);
+
+  postProgress(86, 'Filling holes & removing floating specks...');
+  const cleanWorkMask = postProcessNeuralMask(rawMask, workWidth, workHeight);
+
+  postProgress(95, 'Upscaling Full-HD mask & smoothing edges...');
+  const fullAlphaMask = upscaleMaskBilinear(cleanWorkMask, workWidth, workHeight, width, height);
 
   postProgress(100, 'Cutout complete');
   const alphaBuffer = fullAlphaMask.buffer;
@@ -651,7 +785,7 @@ async function handleSegmentRequest(req: SegmentRequest): Promise<void> {
       id,
       type: 'result',
       alphaBuffer,
-      modelUsed: modelUsedLabel,
+      modelUsed: activeModel,
     },
     [alphaBuffer]
   );
@@ -664,7 +798,7 @@ workerSelf.onmessage = (ev: MessageEvent<SegmentRequest>) => {
     workerSelf.postMessage({
       id: req.id,
       type: 'error',
-      message: err instanceof Error ? err.message : 'Worker segmentation failed.',
+      message: err instanceof Error ? err.message : 'MediaPipe worker segmentation failed.',
     });
   });
 };

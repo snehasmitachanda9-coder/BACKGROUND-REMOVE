@@ -1,7 +1,6 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useRef } from 'react';
 import { ArrowRight, Film, Image as ImageIcon, Layers, Paintbrush, ShieldCheck } from 'lucide-react';
 import type { StudioTab } from '../types/studio';
-import { fastLocalEdgeCutout, fileOrUrlToImageData } from '../utils/segmentation';
 
 interface LandingViewProps {
   onOpenMode: (tab: StudioTab) => void;
@@ -15,35 +14,6 @@ export const LandingView: React.FC<LandingViewProps> = React.memo(({
   onQuickSampleGif,
 }) => {
   const gifCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const [sneakerCutoutUrl, setSneakerCutoutUrl] = useState<string | null>(null);
-
-  // Instant <3ms local thumbnail cutout on landing card — NEVER downloads or initializes AI models on landing load
-  useEffect(() => {
-    let cancelled = false;
-    void fileOrUrlToImageData('/src/assets/images/sample_product_sneaker_1796532265670.jpg', 260)
-      .then(({ imageData, width, height }) => {
-        if (cancelled) return;
-        const alphaMask = fastLocalEdgeCutout(imageData, 30);
-        const canvas = document.createElement('canvas');
-        canvas.width = width;
-        canvas.height = height;
-        const ctx = canvas.getContext('2d');
-        if (!ctx) return;
-        const out = ctx.createImageData(width, height);
-        out.data.set(imageData.data);
-        for (let i = 0; i < alphaMask.length; i++) {
-          out.data[i * 4 + 3] = alphaMask[i];
-        }
-        ctx.putImageData(out, 0, 0);
-        setSneakerCutoutUrl(canvas.toDataURL('image/png'));
-      })
-      .catch(() => {
-        // Keep clean original sneaker photo
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, []);
 
   // Subtle animated preview inside GIF B-Remove card showing checkerboard transparency
   useEffect(() => {
@@ -119,7 +89,7 @@ export const LandingView: React.FC<LandingViewProps> = React.memo(({
           Remove backgrounds from photos and animated GIFs with neural precision
         </h1>
         <p className="mt-4 text-base leading-relaxed text-slate-600 sm:text-lg">
-          Choose your studio mode below to isolate solid, hole-free subjects with ISNet AI segmentation, strip edge fringes, and swap in custom backdrops.
+          Choose your studio mode below to isolate solid, hole-free subjects with Google MediaPipe AI segmentation, strip edge fringes, and swap in custom backdrops.
         </p>
       </section>
 
@@ -169,15 +139,12 @@ export const LandingView: React.FC<LandingViewProps> = React.memo(({
                     Before
                   </span>
                 </div>
-                <div className="relative h-full overflow-hidden checkerboard-bg flex items-center justify-center p-2">
+                <div className="relative h-full overflow-hidden checkerboard-bg flex items-center justify-center p-3">
                   <img
-                    src={
-                      sneakerCutoutUrl ||
-                      '/src/assets/images/sample_product_sneaker_1796532265670.jpg'
-                    }
-                    alt="Transparent product cutout over checkerboard background"
+                    src="/src/assets/images/sample_product_sneaker_1796532265670.jpg"
+                    alt="Studio product preview ready for background removal"
                     referrerPolicy="no-referrer"
-                    className="h-full w-full object-contain"
+                    className="h-full w-full rounded-lg object-cover shadow-xs"
                   />
                   <span className="absolute bottom-2.5 right-2.5 rounded-md bg-emerald-600 px-2 py-0.5 text-xs font-medium text-white">
                     HD Cutout
@@ -317,7 +284,7 @@ export const LandingView: React.FC<LandingViewProps> = React.memo(({
               Private On-Device Processing
             </h3>
             <p className="mt-1 text-sm text-slate-600 leading-relaxed">
-              Dedicated Web Worker ONNX segmentation runs off the UI thread so every button stays instant.
+              Dedicated Web Worker MediaPipe segmentation runs off the UI thread so every button stays instant.
             </p>
           </div>
         </div>

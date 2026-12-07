@@ -95,7 +95,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
   pendingSampleGif,
   onConsumePendingGif,
 }) => {
-  const [enginePref, setEnginePref] = useState<EnginePreference>('isnet_quint8');
+  const [enginePref, setEnginePref] = useState<EnginePreference>('deeplab_v3');
   const [cutoutMode, setCutoutMode] = useState<CutoutMode>('ai');
   const [knockoutColor, setKnockoutColor] = useState<string>('#FFFFFF');
   const [knockoutTolerance, setKnockoutTolerance] = useState<number>(22);
@@ -170,30 +170,37 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
     return () => window.clearTimeout(timer);
   }, [activeTab, gifProject, isGifPlaying, brushMode, activeFrameIdx]);
 
-  // Process Photo Input (Neural AI ISNet + Full-HD Pipeline)
+  // Process Photo Input with Google MediaPipe Neural AI (never auto-thresholds backgrounds)
   const processPhotoInput = useCallback(
     async (source: File | string, fileName?: string) => {
       setErrorMsg(null);
-      setCutoutMode('ai');
       setBrushMode('none');
+      setCutoutMode('ai');
       setZoom(1);
       setPhotoViewMode('slider');
       setProgress({
         active: true,
-        stageLabel: `Initializing Neural AI (${enginePref})...`,
+        stageLabel: 'Preparing MediaPipe Neural AI...',
         percent: 8,
       });
 
       try {
-        await new Promise((r) => setTimeout(r, 16));
+        await new Promise((r) => setTimeout(r, 12));
         const decoded = await fileOrUrlToImageData(source);
+
+        setProgress({
+          active: true,
+          stageLabel: `Segmenting subject (${enginePref})...`,
+          percent: 16,
+        });
         const seg = await segmentImageData(decoded.imageData, {
           preference: enginePref,
+          timeoutMs: 18000,
           onProgress: (pct, label) => {
             setProgress({
               active: true,
               stageLabel: label,
-              percent: Math.max(8, Math.min(99, pct)),
+              percent: Math.max(10, Math.min(99, pct)),
             });
           },
         });
@@ -224,19 +231,19 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
         setErrorMsg(
           err instanceof Error
             ? err.message
-            : 'Neural AI segmentation failed. Please verify your network connection for the first-time ONNX model download and try again.'
+            : 'Background removal failed. Please try again.'
         );
       }
     },
     [enginePref]
   );
 
-  // Process Animated GIF Input (Frame-by-Frame Neural AI Segmentation)
+  // Process Animated GIF Input frame-by-frame with Google MediaPipe Neural AI
   const processGifInput = useCallback(
     async (file: File) => {
       setErrorMsg(null);
-      setCutoutMode('ai');
       setBrushMode('none');
+      setCutoutMode('ai');
       setZoom(1);
       setActiveFrameIdx(0);
       setIsGifPlaying(true);
@@ -311,7 +318,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
         setErrorMsg(
           err instanceof Error
             ? err.message
-            : 'Unable to process this GIF with neural AI. Please verify network access for model download and try again.'
+            : 'Unable to process this GIF. Please try again.'
         );
       }
     },
@@ -500,26 +507,109 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
   );
 
   const handleCutoutModeChange = useCallback(
-    (nextMode: CutoutMode) => {
+    async (nextMode: CutoutMode) => {
       setCutoutMode(nextMode);
       if (nextMode === 'ai') {
-        if (activeTab === 'photo' && initialPhotoMask) {
-          handlePhotoStrokeStart();
-          setPhotoProject((prev) =>
-            prev ? { ...prev, alphaMask: new Uint8ClampedArray(initialPhotoMask) } : null
-          );
-        } else if (activeTab === 'gif' && initialGifMasks.length > 0) {
-          setGifProject((prev) =>
-            prev && initialGifMasks.length === prev.frames.length
-              ? {
-                  ...prev,
-                  frames: prev.frames.map((f, idx) => ({
-                    ...f,
-                    alphaMask: new Uint8ClampedArray(initialGifMasks[idx]),
+        if (activeTab === 'photo') {
+          const current = photoProjectRef.current;
+          if (!current) return;
+          if (initialPhotoMask) {
+            handlePhotoStrokeStart();
+            setPhotoProject((prev) =>
+              prev
+                ? { ...prev, alphaMask: new Uint8ClampedArray(initialPhotoMask), modelUsed: enginePref }
+                : null
+            );
+          } else {
+            // On-demand Neural AI segmentation when upload used instant auto-knockout
+            setProgress({
+              active: true,
+              stageLabel: `Segmenting subject (${enginePref})...`,
+              percent: 18,
+            });
+            try {
+              const seg = await segmentImageData(current.originalImageData, {
+                preference: enginePref,
+                timeoutMs: 18000,
+                onProgress: (pct, label) => {
+                  setProgress({
+                    active: true,
+                    stageLabel: label,
+                    percent: Math.max(12, Math.min(99, pct)),
+                  });
+                },
+              });
+              handlePhotoStrokeStart();
+              setInitialPhotoMask(new Uint8ClampedArray(seg.alphaMask));
+              setPhotoProject((prev) =>
+                prev
+                  ? { ...prev, alphaMask: seg.alphaMask, modelUsed: seg.modelUsed }
+                  : null
+              );
+              setProgress({ active: false, stageLabel: '', percent: 100 });
+            } catch {
+              setProgress({ active: false, stageLabel: '', percent: 0 });
+            }
+          }
+        } else if (activeTab === 'gif') {
+          const currentGif = gifProjectRef.current;
+          if (!currentGif) return;
+          if (initialGifMasks.length === currentGif.frames.length) {
+            setGifProject((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    modelUsed: enginePref,
+                    frames: prev.frames.map((f, idx) => ({
+                      ...f,
+                      alphaMask: new Uint8ClampedArray(initialGifMasks[idx]),
+                    })),
+                  }
+                : prev
+            );
+          } else {
+            // On-demand Neural AI segmentation for GIF frames
+            const total = currentGif.frames.length;
+            setProgress({
+              active: true,
+              stageLabel: `Frame 1/${total}...`,
+              percent: 10,
+              currentFrame: 1,
+              totalFrames: total,
+            });
+            try {
+              const result = await processGifFrames(
+                {
+                  width: currentGif.width,
+                  height: currentGif.height,
+                  originalDimensions: currentGif.originalDimensions,
+                  wasScaled: currentGif.wasScaled,
+                  frames: currentGif.frames.map((f) => ({
+                    imageData: f.originalImageData,
+                    delay: f.delay,
                   })),
+                },
+                enginePref,
+                ({ current, total: totalCount, previewDataUrl, detailLabel }) => {
+                  setProgress({
+                    active: true,
+                    stageLabel: detailLabel || `Frame ${current}/${totalCount}...`,
+                    percent: Math.round((current / totalCount) * 100),
+                    currentFrame: current,
+                    totalFrames: totalCount,
+                    previewDataUrl: previewDataUrl || null,
+                  });
                 }
-              : prev
-          );
+              );
+              setInitialGifMasks(result.frames.map((f) => new Uint8ClampedArray(f.alphaMask)));
+              setGifProject((prev) =>
+                prev ? { ...prev, frames: result.frames, modelUsed: result.modelUsed } : null
+              );
+              setProgress({ active: false, stageLabel: '', percent: 100 });
+            } catch {
+              setProgress({ active: false, stageLabel: '', percent: 0 });
+            }
+          }
         }
       } else {
         applyGlobalKnockout(knockoutColor, knockoutTolerance, true);
@@ -527,6 +617,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
     },
     [
       activeTab,
+      enginePref,
       initialPhotoMask,
       initialGifMasks,
       handlePhotoStrokeStart,
@@ -624,18 +715,38 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
   };
 
   const handleResetMask = () => {
-    setCutoutMode('ai');
-    if (activeTab === 'photo' && photoProject && initialPhotoMask) {
+    if (activeTab === 'photo' && photoProject) {
       handlePhotoStrokeStart();
-      setPhotoProject({ ...photoProject, alphaMask: new Uint8ClampedArray(initialPhotoMask) });
-    } else if (activeTab === 'gif' && gifProject && initialGifMasks.length === gifProject.frames.length) {
-      setGifProject({
-        ...gifProject,
-        frames: gifProject.frames.map((f, idx) => ({
-          ...f,
-          alphaMask: new Uint8ClampedArray(initialGifMasks[idx]),
-        })),
-      });
+      if (initialPhotoMask) {
+        setCutoutMode('ai');
+        setPhotoProject({ ...photoProject, alphaMask: new Uint8ClampedArray(initialPhotoMask) });
+      } else {
+        setCutoutMode('knockout');
+        setPhotoProject({
+          ...photoProject,
+          alphaMask: computeColorKnockoutMask(photoProject.originalImageData, knockoutColor, 22),
+        });
+      }
+    } else if (activeTab === 'gif' && gifProject) {
+      if (initialGifMasks.length === gifProject.frames.length) {
+        setCutoutMode('ai');
+        setGifProject({
+          ...gifProject,
+          frames: gifProject.frames.map((f, idx) => ({
+            ...f,
+            alphaMask: new Uint8ClampedArray(initialGifMasks[idx]),
+          })),
+        });
+      } else {
+        setCutoutMode('knockout');
+        setGifProject({
+          ...gifProject,
+          frames: gifProject.frames.map((f) => ({
+            ...f,
+            alphaMask: computeColorKnockoutMask(f.originalImageData, knockoutColor, 22),
+          })),
+        });
+      }
     }
   };
 
@@ -794,9 +905,8 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
               onChange={(e) => setEnginePref(e.target.value as EnginePreference)}
               className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600"
             >
-              <option value="isnet_quint8">Fast &amp; Crisp AI (isnet_quint8 · Default)</option>
-              <option value="isnet_fp16">High Precision AI (isnet_fp16)</option>
-              <option value="isnet">Studio Max AI (isnet)</option>
+              <option value="deeplab_v3">General Objects &amp; Portraits (MediaPipe DeepLab v3 · Default)</option>
+              <option value="selfie_multiclass">Portrait &amp; Hair Precision (MediaPipe Selfie 256)</option>
             </select>
           </label>
 
@@ -1032,7 +1142,9 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                       <>
                         {photoProject.width} × {photoProject.height} px
                         <span aria-hidden="true"> · </span>
-                        Neural AI ({photoProject.modelUsed})
+                        {photoProject.modelUsed.startsWith('Auto Knock-Out')
+                          ? photoProject.modelUsed
+                          : `Neural AI (${photoProject.modelUsed})`}
                       </>
                     ) : gifProject ? (
                       <>
