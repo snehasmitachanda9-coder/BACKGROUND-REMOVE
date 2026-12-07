@@ -329,7 +329,7 @@ export const BrushCanvasEditor: React.FC<BrushCanvasEditorProps> = React.memo(({
           <div className="pointer-events-none absolute bottom-2.5 left-1/2 -translate-x-1/2 rounded-md bg-slate-900/90 px-3 py-1 text-[11px] font-medium text-white whitespace-nowrap">
             {brushMode === 'wand'
               ? `Magic Wand: Click any inner area to erase (${wandContiguous ? 'Connected Area' : 'All Matching'})`
-              : 'Eyedropper: Click any pixel color on the image to knock out'}
+              : 'Eyedropper: Click background shades to add to Knock-Out palette'}
           </div>
         )}
 

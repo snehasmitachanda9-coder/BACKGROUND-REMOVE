@@ -358,19 +358,45 @@ function getAlignedUint32View(data: Uint8ClampedArray): Uint32Array | null {
 }
 
 /**
- * Global Color Knock-Out (1-Click White / Solid Inner & Outer BG Remover):
- * Executes in a single direct Uint32Array pixel loop (<20ms even on 2000px+ HD images)
- * stripping ALL matching outer and enclosed inner background pixels with smooth alpha anti-aliasing.
+ * Global Multi-Color Knock-Out (1-Click White / Multi-Shade Solid Inner & Outer BG Remover):
+ * Evaluates ALL target colors in the palette simultaneously in a single Uint32Array pixel loop,
+ * stripping matching outer and enclosed inner background pixels with smooth boundary anti-aliasing.
  */
 export function computeColorKnockoutMask(
   imageData: ImageData,
-  targetHex: string,
+  targetHexOrList: string | string[],
   tolerancePercent: number
 ): Uint8ClampedArray {
   const { width, height, data } = imageData;
   const total = width * height;
   const out = new Uint8ClampedArray(total);
-  const [tr, tg, tb] = hexToRgb(targetHex || '#FFFFFF');
+  const u32 = getAlignedUint32View(data);
+
+  const rawList = Array.isArray(targetHexOrList)
+    ? targetHexOrList
+    : [targetHexOrList || '#FFFFFF'];
+
+  const deduped: string[] = [];
+  for (const hex of rawList) {
+    const norm = (hex || '').trim().toUpperCase();
+    if (norm && !deduped.includes(norm)) {
+      deduped.push(norm);
+    }
+  }
+
+  // When target list is empty (e.g., Clear All), preserve original image alpha
+  if (deduped.length === 0) {
+    if (u32) {
+      for (let i = 0; i < total; i++) {
+        out[i] = u32[i] >>> 24;
+      }
+    } else {
+      for (let i = 0; i < total; i++) {
+        out[i] = data[i * 4 + 3];
+      }
+    }
+    return out;
+  }
 
   const tol = Math.max(1, Math.min(100, tolerancePercent));
   const outerDist = 8 + (tol / 100) * 195;
@@ -378,38 +404,104 @@ export function computeColorKnockoutMask(
   const rampSpan = Math.max(1, outerDist - innerDist);
   const innerScaledSq = innerDist * innerDist * 9;
   const outerScaledSq = outerDist * outerDist * 9;
-  const isNearWhite = tr >= 235 && tg >= 235 && tb >= 235;
 
-  const u32 = getAlignedUint32View(data);
+  // Fast single-target path
+  if (deduped.length === 1) {
+    const [tr, tg, tb] = hexToRgb(deduped[0]);
+    const isNearWhite = tr >= 235 && tg >= 235 && tb >= 235;
 
-  if (u32 && !isNearWhite) {
-    for (let i = 0; i < total; i++) {
-      const px = u32[i];
-      const origA = px >>> 24;
-      if (origA < 8) {
-        out[i] = 0;
-        continue;
+    if (u32 && !isNearWhite) {
+      for (let i = 0; i < total; i++) {
+        const px = u32[i];
+        const origA = px >>> 24;
+        if (origA < 8) {
+          out[i] = 0;
+          continue;
+        }
+        const dr = (px & 0xff) - tr;
+        const dg = ((px >>> 8) & 0xff) - tg;
+        const db = ((px >>> 16) & 0xff) - tb;
+        const scaledSq = 2 * dr * dr + 4 * dg * dg + 3 * db * db;
+
+        if (scaledSq <= innerScaledSq) {
+          out[i] = 0;
+        } else if (scaledSq >= outerScaledSq) {
+          out[i] = origA;
+        } else {
+          const dist = Math.sqrt(scaledSq / 9);
+          const ratio = (dist - innerDist) / rampSpan;
+          const smooth = ratio * ratio * (3 - 2 * ratio);
+          out[i] = Math.min(origA, (smooth * 255 + 0.5) | 0);
+        }
       }
-      const dr = (px & 0xff) - tr;
-      const dg = ((px >>> 8) & 0xff) - tg;
-      const db = ((px >>> 16) & 0xff) - tb;
-      const scaledSq = 2 * dr * dr + 4 * dg * dg + 3 * db * db;
-
-      if (scaledSq <= innerScaledSq) {
-        out[i] = 0;
-      } else if (scaledSq >= outerScaledSq) {
-        out[i] = origA;
-      } else {
-        const dist = Math.sqrt(scaledSq / 9);
-        const ratio = (dist - innerDist) / rampSpan;
-        const smooth = ratio * ratio * (3 - 2 * ratio);
-        out[i] = Math.min(origA, (smooth * 255 + 0.5) | 0);
-      }
+      return out;
     }
-    return out;
+
+    if (u32 && isNearWhite) {
+      for (let i = 0; i < total; i++) {
+        const px = u32[i];
+        const origA = px >>> 24;
+        if (origA < 8) {
+          out[i] = 0;
+          continue;
+        }
+        const r = px & 0xff;
+        const g = (px >>> 8) & 0xff;
+        const b = (px >>> 16) & 0xff;
+
+        const minC = r < g ? (r < b ? r : b) : (g < b ? g : b);
+        const maxC = r > g ? (r > b ? r : b) : (g > b ? g : b);
+        const chroma = maxC - minC;
+
+        const dr = r - tr;
+        const dg = g - tg;
+        const db = b - tb;
+        const scaledSq = 2 * dr * dr + 4 * dg * dg + 3 * db * db;
+
+        if (chroma === 0 && scaledSq <= innerScaledSq) {
+          out[i] = 0;
+          continue;
+        }
+        if (scaledSq >= outerScaledSq) {
+          out[i] = origA;
+          continue;
+        }
+
+        const dist = Math.sqrt(scaledSq / 9) + chroma * 0.45;
+        if (dist <= innerDist) {
+          out[i] = 0;
+        } else if (dist >= outerDist) {
+          out[i] = origA;
+        } else {
+          const ratio = (dist - innerDist) / rampSpan;
+          const smooth = ratio * ratio * (3 - 2 * ratio);
+          out[i] = Math.min(origA, (smooth * 255 + 0.5) | 0);
+        }
+      }
+      return out;
+    }
   }
 
-  if (u32 && isNearWhite) {
+  // Multi-target simultaneous evaluation (2+ colors or unaligned fallback)
+  const nTargets = deduped.length;
+  const tR = new Uint8Array(nTargets);
+  const tG = new Uint8Array(nTargets);
+  const tB = new Uint8Array(nTargets);
+  const tNearWhite = new Uint8Array(nTargets);
+  let hasNearWhite = false;
+
+  for (let k = 0; k < nTargets; k++) {
+    const [r, g, b] = hexToRgb(deduped[k]);
+    tR[k] = r;
+    tG[k] = g;
+    tB[k] = b;
+    if (r >= 235 && g >= 235 && b >= 235) {
+      tNearWhite[k] = 1;
+      hasNearWhite = true;
+    }
+  }
+
+  if (u32) {
     for (let i = 0; i < total; i++) {
       const px = u32[i];
       const origA = px >>> 24;
@@ -421,31 +513,53 @@ export function computeColorKnockoutMask(
       const g = (px >>> 8) & 0xff;
       const b = (px >>> 16) & 0xff;
 
-      const minC = r < g ? (r < b ? r : b) : (g < b ? g : b);
-      const maxC = r > g ? (r > b ? r : b) : (g > b ? g : b);
-      const chroma = maxC - minC;
-
-      const dr = r - tr;
-      const dg = g - tg;
-      const db = b - tb;
-      const scaledSq = 2 * dr * dr + 4 * dg * dg + 3 * db * db;
-
-      if (chroma === 0 && scaledSq <= innerScaledSq) {
-        out[i] = 0;
-        continue;
-      }
-      if (scaledSq >= outerScaledSq) {
-        out[i] = origA;
-        continue;
+      let chroma = 0;
+      if (hasNearWhite) {
+        const minC = r < g ? (r < b ? r : b) : (g < b ? g : b);
+        const maxC = r > g ? (r > b ? r : b) : (g > b ? g : b);
+        chroma = maxC - minC;
       }
 
-      const dist = Math.sqrt(scaledSq / 9) + chroma * 0.45;
-      if (dist <= innerDist) {
+      let bestDist = outerDist + 1;
+      let knockedOut = false;
+
+      for (let k = 0; k < nTargets; k++) {
+        const dr = r - tR[k];
+        const dg = g - tG[k];
+        const db = b - tB[k];
+        const scaledSq = 2 * dr * dr + 4 * dg * dg + 3 * db * db;
+
+        if (tNearWhite[k]) {
+          if (chroma === 0 && scaledSq <= innerScaledSq) {
+            knockedOut = true;
+            break;
+          }
+          if (scaledSq < outerScaledSq) {
+            const dist = Math.sqrt(scaledSq / 9) + chroma * 0.45;
+            if (dist <= innerDist) {
+              knockedOut = true;
+              break;
+            }
+            if (dist < bestDist) bestDist = dist;
+          }
+        } else {
+          if (scaledSq <= innerScaledSq) {
+            knockedOut = true;
+            break;
+          }
+          if (scaledSq < outerScaledSq) {
+            const dist = Math.sqrt(scaledSq / 9);
+            if (dist < bestDist) bestDist = dist;
+          }
+        }
+      }
+
+      if (knockedOut) {
         out[i] = 0;
-      } else if (dist >= outerDist) {
+      } else if (bestDist >= outerDist) {
         out[i] = origA;
       } else {
-        const ratio = (dist - innerDist) / rampSpan;
+        const ratio = (bestDist - innerDist) / rampSpan;
         const smooth = ratio * ratio * (3 - 2 * ratio);
         out[i] = Math.min(origA, (smooth * 255 + 0.5) | 0);
       }
@@ -464,21 +578,32 @@ export function computeColorKnockoutMask(
     const r = data[p];
     const g = data[p + 1];
     const b = data[p + 2];
-    const dr = r - tr;
-    const dg = g - tg;
-    const db = b - tb;
-    let dist = Math.sqrt((2 * dr * dr + 4 * dg * dg + 3 * db * db) / 9);
-    if (isNearWhite) {
-      const maxC = Math.max(r, g, b);
-      const minC = Math.min(r, g, b);
-      dist += (maxC - minC) * 0.45;
+    const chroma = hasNearWhite ? Math.max(r, g, b) - Math.min(r, g, b) : 0;
+
+    let bestDist = outerDist + 1;
+    let knockedOut = false;
+
+    for (let k = 0; k < nTargets; k++) {
+      const dr = r - tR[k];
+      const dg = g - tG[k];
+      const db = b - tB[k];
+      let dist = Math.sqrt((2 * dr * dr + 4 * dg * dg + 3 * db * db) / 9);
+      if (tNearWhite[k]) {
+        dist += chroma * 0.45;
+      }
+      if (dist <= innerDist) {
+        knockedOut = true;
+        break;
+      }
+      if (dist < bestDist) bestDist = dist;
     }
-    if (dist <= innerDist) {
+
+    if (knockedOut) {
       out[i] = 0;
-    } else if (dist >= outerDist) {
+    } else if (bestDist >= outerDist) {
       out[i] = origA;
     } else {
-      const ratio = (dist - innerDist) / rampSpan;
+      const ratio = (bestDist - innerDist) / rampSpan;
       const smooth = ratio * ratio * (3 - 2 * ratio);
       out[i] = Math.min(origA, (smooth * 255 + 0.5) | 0);
     }

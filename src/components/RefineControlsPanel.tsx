@@ -5,11 +5,13 @@ import {
   Eye,
   Paintbrush,
   Pipette,
+  Plus,
   Redo2,
   RotateCcw,
   Sparkles,
   Undo2,
   Wand2,
+  X,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
@@ -19,8 +21,12 @@ interface RefineControlsPanelProps {
   cutoutMode: CutoutMode;
   onCutoutModeChange: (mode: CutoutMode) => void;
   onOneClickRemoveWhiteBg: () => void;
-  knockoutColor: string;
-  onKnockoutColorChange: (hex: string) => void;
+  knockoutColors: string[];
+  onAddKnockoutColor: (hex: string) => void;
+  onRemoveKnockoutColor: (hex: string) => void;
+  onClearKnockoutColors: () => void;
+  continuousPick: boolean;
+  onContinuousPickChange: (val: boolean) => void;
   knockoutTolerance: number;
   onKnockoutToleranceChange: (tol: number) => void;
   brushMode: BrushMode;
@@ -48,8 +54,12 @@ export const RefineControlsPanel: React.FC<RefineControlsPanelProps> = React.mem
   cutoutMode,
   onCutoutModeChange,
   onOneClickRemoveWhiteBg,
-  knockoutColor,
-  onKnockoutColorChange,
+  knockoutColors,
+  onAddKnockoutColor,
+  onRemoveKnockoutColor,
+  onClearKnockoutColors,
+  continuousPick,
+  onContinuousPickChange,
   knockoutTolerance,
   onKnockoutToleranceChange,
   brushMode,
@@ -78,6 +88,7 @@ export const RefineControlsPanel: React.FC<RefineControlsPanelProps> = React.mem
   const [localOutlineWidth, setLocalOutlineWidth] = useState(refine.outlineWidth);
   const [localKnockoutTol, setLocalKnockoutTol] = useState(knockoutTolerance);
   const [localWandTol, setLocalWandTol] = useState(wandTolerance);
+  const [customPickerHex, setCustomPickerHex] = useState('#4E79A4');
 
   const refineRef = useRef(refine);
   refineRef.current = refine;
@@ -232,35 +243,116 @@ export const RefineControlsPanel: React.FC<RefineControlsPanelProps> = React.mem
 
         {cutoutMode === 'knockout' && (
           <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 space-y-3">
+            {/* Multi-Color Target Palette Header */}
             <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <label className="flex items-center gap-1.5 text-xs font-medium text-slate-700 cursor-pointer">
-                  <input
-                    type="color"
-                    value={knockoutColor}
-                    onChange={(e) => onKnockoutColorChange(e.target.value.toUpperCase())}
-                    aria-label="Target color to knock out"
-                    className="h-6 w-7 cursor-pointer rounded border border-slate-300 bg-transparent p-0"
-                  />
-                  <span className="font-mono-tabular text-[11px] font-semibold text-slate-800">
-                    {knockoutColor}
-                  </span>
-                </label>
-              </div>
+              <span className="text-[11px] font-semibold text-slate-700">
+                Picked Colors ({knockoutColors.length})
+              </span>
+              {knockoutColors.length > 0 && (
+                <button
+                  type="button"
+                  onClick={onClearKnockoutColors}
+                  className="text-[11px] font-semibold text-rose-600 hover:text-rose-700 hover:underline"
+                >
+                  Clear All
+                </button>
+              )}
+            </div>
 
+            {/* Swatch Chips List */}
+            {knockoutColors.length > 0 ? (
+              <div className="flex flex-wrap gap-1.5">
+                {knockoutColors.map((hex) => (
+                  <span
+                    key={hex}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white pl-1.5 pr-1 py-1 text-[11px] font-medium text-slate-800 shadow-2xs"
+                  >
+                    <span
+                      className="h-3.5 w-3.5 rounded-full border border-slate-300 shrink-0"
+                      style={{ backgroundColor: hex }}
+                    />
+                    <span className="font-mono-tabular font-semibold">{hex}</span>
+                    <button
+                      type="button"
+                      onClick={() => onRemoveKnockoutColor(hex)}
+                      aria-label={`Remove ${hex} from knock-out list`}
+                      title={`Remove ${hex}`}
+                      className="inline-flex h-4 w-4 items-center justify-center rounded text-slate-400 hover:bg-slate-100 hover:text-rose-600"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </span>
+                ))}
+              </div>
+            ) : (
+              <p className="rounded-lg border border-dashed border-slate-200 bg-white px-2.5 py-2 text-[11px] text-slate-500">
+                No target colors selected. Pick colors from the image or add a swatch below.
+              </p>
+            )}
+
+            {/* + Pick Color to Remove + Manual Color Add */}
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <button
                 type="button"
                 onClick={() =>
                   onBrushModeChange(brushMode === 'eyedropper' ? 'none' : 'eyedropper')
                 }
-                className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
+                className={`inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
                   brushMode === 'eyedropper'
                     ? 'border-blue-600 bg-blue-600 text-white'
                     : 'border-slate-200 bg-white text-slate-700 hover:border-blue-400 hover:text-blue-700'
                 }`}
               >
                 <Pipette className="h-3.5 w-3.5" />
-                <span>{brushMode === 'eyedropper' ? 'Click Image...' : 'Pick Color to Remove'}</span>
+                <span>
+                  {brushMode === 'eyedropper' ? 'Picking Shades (Done)' : '+ Pick Color to Remove'}
+                </span>
+              </button>
+
+              <div className="flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-1.5 py-1">
+                <input
+                  type="color"
+                  value={customPickerHex}
+                  onChange={(e) => setCustomPickerHex(e.target.value.toUpperCase())}
+                  aria-label="Choose custom hex color to add"
+                  className="h-5 w-6 cursor-pointer rounded border-0 bg-transparent p-0"
+                />
+                <button
+                  type="button"
+                  onClick={() => onAddKnockoutColor(customPickerHex)}
+                  title="Add custom color to knock-out palette"
+                  className="inline-flex items-center gap-0.5 rounded bg-slate-100 px-1.5 py-0.5 text-[11px] font-semibold text-slate-700 hover:bg-blue-50 hover:text-blue-700"
+                >
+                  <Plus className="h-3 w-3" />
+                  <span>Add</span>
+                </button>
+              </div>
+            </div>
+
+            {/* Continuous Pick Mode Toggle */}
+            <div className="flex items-center justify-between gap-2 rounded-lg border border-slate-200/80 bg-white px-2.5 py-1.5">
+              <div>
+                <span className="block text-[11px] font-semibold text-slate-800">
+                  Continuous Pick Mode
+                </span>
+                <span className="block text-[10px] text-slate-500">
+                  Tap multiple background shades in a row
+                </span>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={continuousPick}
+                onClick={() => onContinuousPickChange(!continuousPick)}
+                className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
+                  continuousPick ? 'bg-blue-600' : 'bg-slate-200'
+                }`}
+              >
+                <span
+                  className={`pointer-events-none inline-block h-4 w-4 transform rounded-full bg-white shadow transition-transform ${
+                    continuousPick ? 'translate-x-4' : 'translate-x-0'
+                  }`}
+                />
               </button>
             </div>
 

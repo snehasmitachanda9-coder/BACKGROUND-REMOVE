@@ -97,7 +97,8 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
 }) => {
   const [enginePref, setEnginePref] = useState<EnginePreference>('deeplab_v3');
   const [cutoutMode, setCutoutMode] = useState<CutoutMode>('ai');
-  const [knockoutColor, setKnockoutColor] = useState<string>('#FFFFFF');
+  const [knockoutColors, setKnockoutColors] = useState<string[]>(['#FFFFFF']);
+  const [continuousPick, setContinuousPick] = useState<boolean>(true);
   const [knockoutTolerance, setKnockoutTolerance] = useState<number>(22);
   const [background, setBackground] = useState<BackgroundState>(DEFAULT_BACKGROUND_STATE);
   const [refine, setRefine] = useState<RefineOptions>(DEFAULT_REFINE);
@@ -137,8 +138,10 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
   const abortControllerRef = useRef<AbortController | null>(null);
   const photoProjectRef = useRef<PhotoProject | null>(null);
   const gifProjectRef = useRef<GifProject | null>(null);
+  const knockoutColorsRef = useRef<string[]>(knockoutColors);
   photoProjectRef.current = photoProject;
   gifProjectRef.current = gifProject;
+  knockoutColorsRef.current = knockoutColors;
 
   // Scroll smoothly when user clicks Refine Brush or Backdrops from top nav
   useEffect(() => {
@@ -467,7 +470,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
   );
 
   const applyGlobalKnockout = useCallback(
-    (targetHex: string, tol: number, pushUndo: boolean) => {
+    (targetHexList: string[], tol: number, pushUndo: boolean) => {
       if (activeTab === 'photo') {
         const current = photoProjectRef.current;
         if (!current) return;
@@ -480,13 +483,23 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
         }
         const nextMask = computeColorKnockoutMask(
           current.originalImageData,
-          targetHex,
+          targetHexList,
           tol
         );
         setPhotoProject((prev) => (prev ? { ...prev, alphaMask: nextMask } : null));
       } else {
         const currentGif = gifProjectRef.current;
         if (!currentGif) return;
+        if (pushUndo) {
+          const activeFrame = currentGif.frames[activeFrameIdx];
+          if (activeFrame) {
+            setGifUndoStack((prev) => [
+              ...prev.slice(-19),
+              { frameIdx: activeFrameIdx, mask: new Uint8ClampedArray(activeFrame.alphaMask) },
+            ]);
+            setGifRedoStack([]);
+          }
+        }
         setGifProject((prev) => {
           if (!prev) return null;
           return {
@@ -495,7 +508,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
               ...frame,
               alphaMask: computeColorKnockoutMask(
                 frame.originalImageData,
-                targetHex,
+                targetHexList,
                 tol
               ),
             })),
@@ -503,7 +516,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
         });
       }
     },
-    [activeTab]
+    [activeTab, activeFrameIdx]
   );
 
   const handleCutoutModeChange = useCallback(
@@ -612,7 +625,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
           }
         }
       } else {
-        applyGlobalKnockout(knockoutColor, knockoutTolerance, true);
+        applyGlobalKnockout(knockoutColorsRef.current, knockoutTolerance, true);
       }
     },
     [
@@ -622,46 +635,75 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
       initialGifMasks,
       handlePhotoStrokeStart,
       applyGlobalKnockout,
-      knockoutColor,
       knockoutTolerance,
     ]
   );
 
   const handleOneClickRemoveWhiteBg = useCallback(() => {
-    const tol = knockoutColor === '#FFFFFF' ? knockoutTolerance : 22;
+    const curColors = knockoutColorsRef.current;
+    const nextColors =
+      cutoutMode === 'knockout'
+        ? curColors.includes('#FFFFFF')
+          ? curColors
+          : [...curColors, '#FFFFFF']
+        : ['#FFFFFF'];
+    const tol = curColors.includes('#FFFFFF') ? knockoutTolerance : 22;
     setCutoutMode('knockout');
-    setKnockoutColor('#FFFFFF');
+    setKnockoutColors(nextColors);
     setKnockoutTolerance(tol);
-    applyGlobalKnockout('#FFFFFF', tol, true);
-  }, [knockoutColor, knockoutTolerance, applyGlobalKnockout]);
+    applyGlobalKnockout(nextColors, tol, true);
+  }, [cutoutMode, knockoutTolerance, applyGlobalKnockout]);
 
-  const handleKnockoutColorChange = useCallback(
+  const handleAddKnockoutColor = useCallback(
     (hex: string) => {
+      const normalized = hex.trim().toUpperCase();
+      if (!normalized) return;
+      const curColors = knockoutColorsRef.current;
+      const nextColors = curColors.includes(normalized)
+        ? curColors
+        : [...curColors, normalized];
       setCutoutMode('knockout');
-      setKnockoutColor(hex);
-      applyGlobalKnockout(hex, knockoutTolerance, false);
+      setKnockoutColors(nextColors);
+      applyGlobalKnockout(nextColors, knockoutTolerance, true);
     },
     [knockoutTolerance, applyGlobalKnockout]
   );
+
+  const handleRemoveKnockoutColor = useCallback(
+    (hex: string) => {
+      const normalized = hex.trim().toUpperCase();
+      const nextColors = knockoutColorsRef.current.filter((c) => c !== normalized);
+      setCutoutMode('knockout');
+      setKnockoutColors(nextColors);
+      applyGlobalKnockout(nextColors, knockoutTolerance, true);
+    },
+    [knockoutTolerance, applyGlobalKnockout]
+  );
+
+  const handleClearKnockoutColors = useCallback(() => {
+    setCutoutMode('knockout');
+    setKnockoutColors([]);
+    applyGlobalKnockout([], knockoutTolerance, true);
+  }, [knockoutTolerance, applyGlobalKnockout]);
 
   const handleKnockoutToleranceChange = useCallback(
     (tol: number) => {
       setKnockoutTolerance(tol);
       if (cutoutMode === 'knockout') {
-        applyGlobalKnockout(knockoutColor, tol, false);
+        applyGlobalKnockout(knockoutColorsRef.current, tol, false);
       }
     },
-    [cutoutMode, knockoutColor, applyGlobalKnockout]
+    [cutoutMode, applyGlobalKnockout]
   );
 
   const handlePickKnockoutColor = useCallback(
     (hex: string) => {
-      setCutoutMode('knockout');
-      setKnockoutColor(hex);
-      setBrushMode('none');
-      applyGlobalKnockout(hex, knockoutTolerance, true);
+      handleAddKnockoutColor(hex);
+      if (!continuousPick) {
+        setBrushMode('none');
+      }
     },
-    [knockoutTolerance, applyGlobalKnockout]
+    [handleAddKnockoutColor, continuousPick]
   );
 
   const handleUndo = () => {
@@ -724,7 +766,11 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
         setCutoutMode('knockout');
         setPhotoProject({
           ...photoProject,
-          alphaMask: computeColorKnockoutMask(photoProject.originalImageData, knockoutColor, 22),
+          alphaMask: computeColorKnockoutMask(
+            photoProject.originalImageData,
+            knockoutColorsRef.current,
+            knockoutTolerance
+          ),
         });
       }
     } else if (activeTab === 'gif' && gifProject) {
@@ -743,7 +789,11 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
           ...gifProject,
           frames: gifProject.frames.map((f) => ({
             ...f,
-            alphaMask: computeColorKnockoutMask(f.originalImageData, knockoutColor, 22),
+            alphaMask: computeColorKnockoutMask(
+              f.originalImageData,
+              knockoutColorsRef.current,
+              knockoutTolerance
+            ),
           })),
         });
       }
@@ -1381,8 +1431,12 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
               cutoutMode={cutoutMode}
               onCutoutModeChange={handleCutoutModeChange}
               onOneClickRemoveWhiteBg={handleOneClickRemoveWhiteBg}
-              knockoutColor={knockoutColor}
-              onKnockoutColorChange={handleKnockoutColorChange}
+              knockoutColors={knockoutColors}
+              onAddKnockoutColor={handleAddKnockoutColor}
+              onRemoveKnockoutColor={handleRemoveKnockoutColor}
+              onClearKnockoutColors={handleClearKnockoutColors}
+              continuousPick={continuousPick}
+              onContinuousPickChange={setContinuousPick}
               knockoutTolerance={knockoutTolerance}
               onKnockoutToleranceChange={handleKnockoutToleranceChange}
               brushMode={brushMode}
