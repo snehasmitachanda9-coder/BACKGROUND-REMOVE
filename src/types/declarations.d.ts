@@ -104,3 +104,19 @@ declare module 'gifenc' {
   ): Uint8Array;
   export function nearestColorIndex(palette: number[][], pixel: number[]): number;
 }
+
+declare module 'onnxruntime-web' {
+  export interface OrtEnv {
+    wasm?: {
+      numThreads?: number;
+      simd?: boolean;
+      wasmPaths?: string | Record<string, string>;
+    };
+  }
+  export const env: OrtEnv;
+  const ortDefault: {
+    env: OrtEnv;
+  };
+  export default ortDefault;
+}
+

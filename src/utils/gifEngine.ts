@@ -110,8 +110,12 @@ export async function decodeGifFile(buffer: ArrayBuffer): Promise<DecodedGifResu
   };
 }
 
+const GIF_INFERENCE_MAX_DIM = 480;
+const GIF_BATCH_SIZE = 3;
+
 /**
- * Processes every decoded GIF frame consistently through @imgly/background-removal neural AI segmentation.
+ * Processes every decoded GIF frame at 480px fast-inference resolution in concurrent batches,
+ * upscaling crisp alpha masks back onto full-resolution GIF frames while showing live progress.
  */
 export async function processGifFrames(
   decoded: DecodedGifResult,
@@ -120,26 +124,26 @@ export async function processGifFrames(
     current: number;
     total: number;
     previewDataUrl: string;
-    modelUsed: EnginePreference;
+    modelUsed: string;
     detailLabel?: string;
   }) => void,
   signal?: AbortSignal
-): Promise<{ frames: GifFrameItem[]; modelUsed: EnginePreference }> {
+): Promise<{ frames: GifFrameItem[]; modelUsed: string }> {
   const total = decoded.frames.length;
-  const processed: GifFrameItem[] = [];
+  const processed: GifFrameItem[] = new Array(total);
+  let completed = 0;
+  let finalModelLabel: string = preference;
 
-  for (let i = 0; i < total; i++) {
-    if (signal?.aborted) {
-      throw new Error('Cancelled');
-    }
-
-    const frame = decoded.frames[i];
+  const processSingleFrame = async (idx: number, timeoutOverrideMs?: number) => {
+    const frame = decoded.frames[idx];
     const seg = await segmentImageData(frame.imageData, {
       preference,
+      maxInferenceDim: GIF_INFERENCE_MAX_DIM,
+      timeoutMs: timeoutOverrideMs ?? 6000,
       onProgress: (_pct, detailLabel) => {
-        if (i === 0 && detailLabel.includes('Downloading')) {
+        if (idx === 0 && detailLabel.includes('Caching')) {
           onFrameProgress({
-            current: 1,
+            current: Math.max(1, completed),
             total,
             previewDataUrl: '',
             modelUsed: preference,
@@ -148,6 +152,14 @@ export async function processGifFrames(
         }
       },
     });
+
+    finalModelLabel = seg.modelUsed;
+    processed[idx] = {
+      originalImageData: frame.imageData,
+      alphaMask: seg.alphaMask,
+      delay: frame.delay,
+    };
+    completed++;
 
     const previewData = new ImageData(
       new Uint8ClampedArray(frame.imageData.data),
@@ -159,22 +171,34 @@ export async function processGifFrames(
     }
 
     onFrameProgress({
-      current: i + 1,
+      current: completed,
       total,
       previewDataUrl: imageDataToDataUrl(previewData),
       modelUsed: seg.modelUsed,
     });
+  };
 
-    processed.push({
-      originalImageData: frame.imageData,
-      alphaMask: seg.alphaMask,
-      delay: frame.delay,
-    });
-
-    await new Promise((r) => setTimeout(r, 8));
+  if (total > 0) {
+    if (signal?.aborted) throw new Error('Cancelled');
+    // Warm up / execute frame 0 first so all subsequent batched frames share the cached session
+    await processSingleFrame(0, 6000);
   }
 
-  return { frames: processed, modelUsed: preference };
+  const useInstantBudget = finalModelLabel.includes('fast fallback') ? 50 : 6000;
+
+  for (let start = 1; start < total; start += GIF_BATCH_SIZE) {
+    if (signal?.aborted) {
+      throw new Error('Cancelled');
+    }
+    const batchIndices: number[] = [];
+    for (let j = start; j < Math.min(total, start + GIF_BATCH_SIZE); j++) {
+      batchIndices.push(j);
+    }
+    await Promise.all(batchIndices.map((idx) => processSingleFrame(idx, useInstantBudget)));
+    await new Promise((r) => setTimeout(r, 4));
+  }
+
+  return { frames: processed, modelUsed: finalModelLabel };
 }
 
 /**

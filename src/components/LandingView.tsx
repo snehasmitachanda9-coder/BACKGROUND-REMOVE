@@ -23,7 +23,11 @@ export const LandingView: React.FC<LandingViewProps> = ({
     void fileOrUrlToImageData('/src/assets/images/sample_product_sneaker_1796532265670.jpg', 480)
       .then(async ({ imageData, width, height }) => {
         if (cancelled) return;
-        const seg = await segmentImageData(imageData, { preference: 'isnet_fp16' });
+        const seg = await segmentImageData(imageData, {
+          preference: 'isnet_quint8',
+          maxInferenceDim: 480,
+          timeoutMs: 6000,
+        });
         if (cancelled) return;
         const canvas = document.createElement('canvas');
         canvas.width = width;

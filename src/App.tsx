@@ -15,9 +15,9 @@ export default function App() {
   } | null>(null);
   const [pendingSampleGif, setPendingSampleGif] = useState<'mascot' | 'rocket' | null>(null);
 
-  // Preload high-accuracy neural ISNet model in background for fast workspace execution
+  // Preload lightweight quantized neural model (isnet_quint8) silently in background
   useEffect(() => {
-    warmupNeuralModel('isnet_fp16');
+    warmupNeuralModel('isnet_quint8');
   }, []);
 
   const handleOpenMode = (tab: StudioTab, sectionHint?: 'brush' | 'backdrops') => {

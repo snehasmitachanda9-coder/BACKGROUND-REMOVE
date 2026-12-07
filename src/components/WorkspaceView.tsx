@@ -92,7 +92,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
   pendingSampleGif,
   onConsumePendingGif,
 }) => {
-  const [enginePref, setEnginePref] = useState<EnginePreference>('isnet_fp16');
+  const [enginePref, setEnginePref] = useState<EnginePreference>('isnet_quint8');
   const [background, setBackground] = useState<BackgroundState>(DEFAULT_BACKGROUND_STATE);
   const [refine, setRefine] = useState<RefineOptions>(DEFAULT_REFINE);
   const [brushMode, setBrushMode] = useState<BrushMode>('none');
@@ -244,7 +244,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
 
         setProgress({
           active: true,
-          stageLabel: `Running Neural AI (${enginePref}): Frame 1 of ${total}...`,
+          stageLabel: `Frame 1/${total}...`,
           percent: 10,
           currentFrame: 1,
           totalFrames: total,
@@ -256,7 +256,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
           ({ current, total: totalCount, previewDataUrl, detailLabel }) => {
             setProgress({
               active: true,
-              stageLabel: detailLabel || `Removing background: Frame ${current} of ${totalCount}...`,
+              stageLabel: detailLabel || `Frame ${current}/${totalCount}...`,
               percent: Math.round((current / totalCount) * 100),
               currentFrame: current,
               totalFrames: totalCount,
@@ -638,9 +638,9 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
               onChange={(e) => setEnginePref(e.target.value as EnginePreference)}
               className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600"
             >
-              <option value="isnet_fp16">Neural AI High Precision (isnet_fp16)</option>
-              <option value="isnet">Neural AI Studio Max (isnet)</option>
-              <option value="isnet_quint8">Neural AI Fast (isnet_quint8)</option>
+              <option value="isnet_quint8">Fast &amp; Crisp AI (isnet_quint8 · Default)</option>
+              <option value="isnet_fp16">High Precision AI (isnet_fp16)</option>
+              <option value="isnet">Studio Max AI (isnet)</option>
             </select>
           </label>
 

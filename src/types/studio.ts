@@ -1,6 +1,6 @@
 export type AppView = 'landing' | 'workspace';
 export type StudioTab = 'photo' | 'gif';
-export type EnginePreference = 'isnet_fp16' | 'isnet' | 'isnet_quint8';
+export type EnginePreference = 'isnet_quint8' | 'isnet_fp16' | 'isnet';
 
 export type BackgroundTab = 'transparent' | 'colors' | 'scenes' | 'custom';
 
@@ -36,7 +36,7 @@ export interface PhotoProject {
   originalImageData: ImageData;
   originalDataUrl: string;
   alphaMask: Uint8ClampedArray;
-  modelUsed: EnginePreference;
+  modelUsed: string;
 }
 
 export interface GifFrameItem {
@@ -52,7 +52,7 @@ export interface GifProject {
   height: number;
   frames: GifFrameItem[];
   originalDataUrl: string;
-  modelUsed: EnginePreference;
+  modelUsed: string;
   wasScaled: boolean;
   originalDimensions: { width: number; height: number };
 }
