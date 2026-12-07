@@ -1,7 +1,12 @@
 import React, { useCallback, useEffect, useMemo, useRef } from 'react';
 import type { BackgroundState, BrushMode, RefineOptions } from '../types/studio';
 import { drawBackgroundToCanvas } from '../utils/backgrounds';
-import { downsampleForPreview, renderCutoutLayerCanvas } from '../utils/segmentation';
+import {
+  applyMagicWandMask,
+  downsampleForPreview,
+  renderCutoutLayerCanvas,
+  rgbToHex,
+} from '../utils/segmentation';
 
 interface BrushCanvasEditorProps {
   originalImageData: ImageData;
@@ -10,11 +15,14 @@ interface BrushCanvasEditorProps {
   height: number;
   brushMode: BrushMode;
   brushSize: number;
+  wandTolerance: number;
+  wandContiguous: boolean;
   zoom: number;
   refine: RefineOptions;
   background: BackgroundState;
   onMaskStrokeStart: () => void;
   onMaskChange: (nextMask: Uint8ClampedArray) => void;
+  onPickKnockoutColor: (hex: string) => void;
 }
 
 export const BrushCanvasEditor: React.FC<BrushCanvasEditorProps> = React.memo(({
@@ -24,11 +32,14 @@ export const BrushCanvasEditor: React.FC<BrushCanvasEditorProps> = React.memo(({
   height,
   brushMode,
   brushSize,
+  wandTolerance,
+  wandContiguous,
   zoom,
   refine,
   background,
   onMaskStrokeStart,
   onMaskChange,
+  onPickKnockoutColor,
 }) => {
   const displayCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const bgCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -144,12 +155,14 @@ export const BrushCanvasEditor: React.FC<BrushCanvasEditorProps> = React.memo(({
     return { x, y };
   };
 
+  const isStrokeBrush = brushMode === 'erase' || brushMode === 'restore';
+
   // Update brush ring cursor directly on DOM without triggering React state re-renders
   const updateCursorRing = (clientX: number, clientY: number, visible: boolean) => {
     const ring = cursorRingRef.current;
     const canvas = displayCanvasRef.current;
     if (!ring || !canvas) return;
-    if (!visible || brushMode === 'none') {
+    if (!visible || !isStrokeBrush) {
       ring.style.display = 'none';
       return;
     }
@@ -202,7 +215,7 @@ export const BrushCanvasEditor: React.FC<BrushCanvasEditorProps> = React.memo(({
   };
 
   const paintLine = (from: { x: number; y: number }, to: { x: number; y: number }) => {
-    if (brushMode === 'none') return;
+    if (brushMode !== 'erase' && brushMode !== 'restore') return;
     const radius = Math.max(2, brushSize / 2);
     const dist = Math.hypot(to.x - from.x, to.y - from.y);
     const step = Math.max(1, radius * 0.25);
@@ -224,18 +237,49 @@ export const BrushCanvasEditor: React.FC<BrushCanvasEditorProps> = React.memo(({
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (brushMode === 'none') return;
+
+    const pt = getCanvasCoordinates(e.clientX, e.clientY);
+
+    if (brushMode === 'eyedropper') {
+      const sx = Math.max(0, Math.min(width - 1, Math.round(pt.x)));
+      const sy = Math.max(0, Math.min(height - 1, Math.round(pt.y)));
+      const p = (sy * width + sx) * 4;
+      const hex = rgbToHex(
+        originalImageData.data[p],
+        originalImageData.data[p + 1],
+        originalImageData.data[p + 2]
+      );
+      onPickKnockoutColor(hex);
+      return;
+    }
+
+    if (brushMode === 'wand') {
+      onMaskStrokeStart();
+      const nextMask = applyMagicWandMask(
+        originalImageData,
+        workingMaskRef.current,
+        pt.x,
+        pt.y,
+        wandTolerance,
+        wandContiguous
+      );
+      workingMaskRef.current = nextMask;
+      scheduleComposite(nextMask);
+      onMaskChange(nextMask);
+      return;
+    }
+
     e.currentTarget.setPointerCapture(e.pointerId);
     onMaskStrokeStart();
     isDrawingRef.current = true;
-    const pt = getCanvasCoordinates(e.clientX, e.clientY);
     lastPosRef.current = pt;
     paintLine(pt, pt);
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    updateCursorRing(e.clientX, e.clientY, brushMode !== 'none');
+    updateCursorRing(e.clientX, e.clientY, isStrokeBrush);
 
-    if (!isDrawingRef.current || brushMode === 'none') return;
+    if (!isDrawingRef.current || !isStrokeBrush) return;
     const pt = getCanvasCoordinates(e.clientX, e.clientY);
     paintLine(lastPosRef.current ?? pt, pt);
     lastPosRef.current = pt;
@@ -247,6 +291,13 @@ export const BrushCanvasEditor: React.FC<BrushCanvasEditorProps> = React.memo(({
     lastPosRef.current = null;
     onMaskChange(new Uint8ClampedArray(workingMaskRef.current));
   };
+
+  const cursorClass =
+    brushMode === 'none'
+      ? 'cursor-default'
+      : brushMode === 'wand' || brushMode === 'eyedropper'
+        ? 'cursor-crosshair'
+        : 'cursor-none';
 
   return (
     <div className="relative flex min-h-[380px] max-h-[560px] w-full items-center justify-center overflow-auto p-4 sm:p-6">
@@ -270,10 +321,17 @@ export const BrushCanvasEditor: React.FC<BrushCanvasEditorProps> = React.memo(({
               cursorRingRef.current.style.display = 'none';
             }
           }}
-          className={`block h-auto w-full touch-none select-none ${
-            brushMode === 'none' ? 'cursor-default' : 'cursor-none'
-          }`}
+          className={`block h-auto w-full touch-none select-none ${cursorClass}`}
         />
+
+        {/* Contextual Hint Bar when Magic Wand or Eyedropper is active */}
+        {(brushMode === 'wand' || brushMode === 'eyedropper') && (
+          <div className="pointer-events-none absolute bottom-2.5 left-1/2 -translate-x-1/2 rounded-md bg-slate-900/90 px-3 py-1 text-[11px] font-medium text-white whitespace-nowrap">
+            {brushMode === 'wand'
+              ? `Magic Wand: Click any inner area to erase (${wandContiguous ? 'Connected Area' : 'All Matching'})`
+              : 'Eyedropper: Click any pixel color on the image to knock out'}
+          </div>
+        )}
 
         {/* Live Brush Ring positioned via direct DOM ref (0 React re-renders on hover/paint) */}
         <div

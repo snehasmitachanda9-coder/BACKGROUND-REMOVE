@@ -1,6 +1,7 @@
 export type AppView = 'landing' | 'workspace';
 export type StudioTab = 'photo' | 'gif';
 export type EnginePreference = 'isnet_quint8' | 'isnet_fp16' | 'isnet';
+export type CutoutMode = 'ai' | 'knockout';
 
 export type BackgroundTab = 'transparent' | 'colors' | 'scenes' | 'custom';
 
@@ -26,7 +27,7 @@ export interface RefineOptions {
   dropShadow: boolean;
 }
 
-export type BrushMode = 'none' | 'erase' | 'restore';
+export type BrushMode = 'none' | 'erase' | 'restore' | 'wand' | 'eyedropper';
 
 export interface PhotoProject {
   id: string;

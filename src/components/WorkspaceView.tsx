@@ -16,6 +16,7 @@ import {
 import type {
   BackgroundState,
   BrushMode,
+  CutoutMode,
   EnginePreference,
   GifProject,
   PhotoProject,
@@ -38,6 +39,7 @@ import {
   processGifFrames,
 } from '../utils/gifEngine';
 import {
+  computeColorKnockoutMask,
   downsampleForPreview,
   fileOrUrlToImageData,
   renderCutoutLayerCanvas,
@@ -94,10 +96,15 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
   onConsumePendingGif,
 }) => {
   const [enginePref, setEnginePref] = useState<EnginePreference>('isnet_quint8');
+  const [cutoutMode, setCutoutMode] = useState<CutoutMode>('ai');
+  const [knockoutColor, setKnockoutColor] = useState<string>('#FFFFFF');
+  const [knockoutTolerance, setKnockoutTolerance] = useState<number>(22);
   const [background, setBackground] = useState<BackgroundState>(DEFAULT_BACKGROUND_STATE);
   const [refine, setRefine] = useState<RefineOptions>(DEFAULT_REFINE);
   const [brushMode, setBrushMode] = useState<BrushMode>('none');
   const [brushSize, setBrushSize] = useState<number>(28);
+  const [wandTolerance, setWandTolerance] = useState<number>(22);
+  const [wandContiguous, setWandContiguous] = useState<boolean>(true);
   const [zoom, setZoom] = useState<number>(1);
   const [photoViewMode, setPhotoViewMode] = useState<'slider' | 'brush'>('slider');
 
@@ -167,6 +174,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
   const processPhotoInput = useCallback(
     async (source: File | string, fileName?: string) => {
       setErrorMsg(null);
+      setCutoutMode('ai');
       setBrushMode('none');
       setZoom(1);
       setPhotoViewMode('slider');
@@ -227,6 +235,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
   const processGifInput = useCallback(
     async (file: File) => {
       setErrorMsg(null);
+      setCutoutMode('ai');
       setBrushMode('none');
       setZoom(1);
       setActiveFrameIdx(0);
@@ -450,6 +459,120 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
     [activeTab]
   );
 
+  const applyGlobalKnockout = useCallback(
+    (targetHex: string, tol: number, pushUndo: boolean) => {
+      if (activeTab === 'photo') {
+        const current = photoProjectRef.current;
+        if (!current) return;
+        if (pushUndo) {
+          setPhotoUndoStack((prev) => [
+            ...prev.slice(-19),
+            new Uint8ClampedArray(current.alphaMask),
+          ]);
+          setPhotoRedoStack([]);
+        }
+        const nextMask = computeColorKnockoutMask(
+          current.originalImageData,
+          targetHex,
+          tol
+        );
+        setPhotoProject((prev) => (prev ? { ...prev, alphaMask: nextMask } : null));
+      } else {
+        const currentGif = gifProjectRef.current;
+        if (!currentGif) return;
+        setGifProject((prev) => {
+          if (!prev) return null;
+          return {
+            ...prev,
+            frames: prev.frames.map((frame) => ({
+              ...frame,
+              alphaMask: computeColorKnockoutMask(
+                frame.originalImageData,
+                targetHex,
+                tol
+              ),
+            })),
+          };
+        });
+      }
+    },
+    [activeTab]
+  );
+
+  const handleCutoutModeChange = useCallback(
+    (nextMode: CutoutMode) => {
+      setCutoutMode(nextMode);
+      if (nextMode === 'ai') {
+        if (activeTab === 'photo' && initialPhotoMask) {
+          handlePhotoStrokeStart();
+          setPhotoProject((prev) =>
+            prev ? { ...prev, alphaMask: new Uint8ClampedArray(initialPhotoMask) } : null
+          );
+        } else if (activeTab === 'gif' && initialGifMasks.length > 0) {
+          setGifProject((prev) =>
+            prev && initialGifMasks.length === prev.frames.length
+              ? {
+                  ...prev,
+                  frames: prev.frames.map((f, idx) => ({
+                    ...f,
+                    alphaMask: new Uint8ClampedArray(initialGifMasks[idx]),
+                  })),
+                }
+              : prev
+          );
+        }
+      } else {
+        applyGlobalKnockout(knockoutColor, knockoutTolerance, true);
+      }
+    },
+    [
+      activeTab,
+      initialPhotoMask,
+      initialGifMasks,
+      handlePhotoStrokeStart,
+      applyGlobalKnockout,
+      knockoutColor,
+      knockoutTolerance,
+    ]
+  );
+
+  const handleOneClickRemoveWhiteBg = useCallback(() => {
+    const tol = knockoutColor === '#FFFFFF' ? knockoutTolerance : 22;
+    setCutoutMode('knockout');
+    setKnockoutColor('#FFFFFF');
+    setKnockoutTolerance(tol);
+    applyGlobalKnockout('#FFFFFF', tol, true);
+  }, [knockoutColor, knockoutTolerance, applyGlobalKnockout]);
+
+  const handleKnockoutColorChange = useCallback(
+    (hex: string) => {
+      setCutoutMode('knockout');
+      setKnockoutColor(hex);
+      applyGlobalKnockout(hex, knockoutTolerance, false);
+    },
+    [knockoutTolerance, applyGlobalKnockout]
+  );
+
+  const handleKnockoutToleranceChange = useCallback(
+    (tol: number) => {
+      setKnockoutTolerance(tol);
+      if (cutoutMode === 'knockout') {
+        applyGlobalKnockout(knockoutColor, tol, false);
+      }
+    },
+    [cutoutMode, knockoutColor, applyGlobalKnockout]
+  );
+
+  const handlePickKnockoutColor = useCallback(
+    (hex: string) => {
+      setCutoutMode('knockout');
+      setKnockoutColor(hex);
+      setBrushMode('none');
+      applyGlobalKnockout(hex, knockoutTolerance, true);
+    },
+    [knockoutTolerance, applyGlobalKnockout]
+  );
+
   const handleUndo = () => {
     if (activeTab === 'photo' && photoProject && photoUndoStack.length > 0) {
       const previous = photoUndoStack[photoUndoStack.length - 1];
@@ -501,6 +624,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
   };
 
   const handleResetMask = () => {
+    setCutoutMode('ai');
     if (activeTab === 'photo' && photoProject && initialPhotoMask) {
       handlePhotoStrokeStart();
       setPhotoProject({ ...photoProject, alphaMask: new Uint8ClampedArray(initialPhotoMask) });
@@ -1003,11 +1127,14 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                       height={photoProject.height}
                       brushMode={brushMode}
                       brushSize={brushSize}
+                      wandTolerance={wandTolerance}
+                      wandContiguous={wandContiguous}
                       zoom={zoom}
                       refine={refine}
                       background={background}
                       onMaskStrokeStart={handlePhotoStrokeStart}
                       onMaskChange={handlePhotoMaskChange}
+                      onPickKnockoutColor={handlePickKnockoutColor}
                     />
                   )
                 )}
@@ -1021,11 +1148,14 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                       height={gifProject.height}
                       brushMode={brushMode}
                       brushSize={brushSize}
+                      wandTolerance={wandTolerance}
+                      wandContiguous={wandContiguous}
                       zoom={zoom}
                       refine={refine}
                       background={background}
                       onMaskStrokeStart={handleGifStrokeStart}
                       onMaskChange={handleGifMaskChange}
+                      onPickKnockoutColor={handlePickKnockoutColor}
                     />
                     {/* Frame Scrubber Strip */}
                     {gifProject.frames.length > 1 && (
@@ -1136,10 +1266,21 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
           {/* Right Studio Panels (Brush Refine + Background Studio) */}
           <aside className="lg:col-span-5 xl:col-span-4 space-y-5">
             <RefineControlsPanel
+              cutoutMode={cutoutMode}
+              onCutoutModeChange={handleCutoutModeChange}
+              onOneClickRemoveWhiteBg={handleOneClickRemoveWhiteBg}
+              knockoutColor={knockoutColor}
+              onKnockoutColorChange={handleKnockoutColorChange}
+              knockoutTolerance={knockoutTolerance}
+              onKnockoutToleranceChange={handleKnockoutToleranceChange}
               brushMode={brushMode}
               onBrushModeChange={handleBrushModeChange}
               brushSize={brushSize}
               onBrushSizeChange={setBrushSize}
+              wandTolerance={wandTolerance}
+              onWandToleranceChange={setWandTolerance}
+              wandContiguous={wandContiguous}
+              onWandContiguousChange={setWandContiguous}
               zoom={zoom}
               onZoomChange={setZoom}
               canUndo={

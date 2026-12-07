@@ -465,6 +465,189 @@ function hexToRgb(hex: string): [number, number, number] {
   return [(num >> 16) & 255, (num >> 8) & 255, num & 255];
 }
 
+export function rgbToHex(r: number, g: number, b: number): string {
+  const toHex = (n: number) => Math.max(0, Math.min(255, Math.round(n))).toString(16).padStart(2, '0');
+  return `#${toHex(r)}${toHex(g)}${toHex(b)}`.toUpperCase();
+}
+
+/**
+ * Global Color Knock-Out (1-Click White / Solid Inner & Outer BG Remover):
+ * Strips ALL matching target-color pixels across the entire image—both outside AND inside
+ * enclosed regions (maps, continents, letters, stamps, handles)—with smooth anti-aliased edges.
+ */
+export function computeColorKnockoutMask(
+  imageData: ImageData,
+  targetHex: string,
+  tolerancePercent: number
+): Uint8ClampedArray {
+  const { width, height, data } = imageData;
+  const total = width * height;
+  const out = new Uint8ClampedArray(total);
+  const [tr, tg, tb] = hexToRgb(targetHex || '#FFFFFF');
+
+  const tol = Math.max(1, Math.min(100, tolerancePercent));
+  // Weighted perceptual color radius (max distance in weighted space ~255)
+  const outerDist = 8 + (tol / 100) * 195;
+  const innerDist = outerDist * 0.68;
+  const rampSpan = Math.max(1, outerDist - innerDist);
+  const isNearWhite = tr >= 235 && tg >= 235 && tb >= 235;
+
+  for (let i = 0; i < total; i++) {
+    const p = i * 4;
+    const origA = data[p + 3];
+    if (origA < 8) {
+      out[i] = 0;
+      continue;
+    }
+
+    const r = data[p];
+    const g = data[p + 1];
+    const b = data[p + 2];
+
+    const dr = r - tr;
+    const dg = g - tg;
+    const db = b - tb;
+    // Perceptual RGB distance
+    let dist = Math.sqrt((2 * dr * dr + 4 * dg * dg + 3 * db * db) / 9);
+
+    // For near-white knockouts, preserve tinted/colored lines even at higher tolerance
+    if (isNearWhite) {
+      const maxC = Math.max(r, g, b);
+      const minC = Math.min(r, g, b);
+      const chroma = maxC - minC;
+      dist += chroma * 0.45;
+    }
+
+    if (dist <= innerDist) {
+      out[i] = 0;
+    } else if (dist >= outerDist) {
+      out[i] = origA;
+    } else {
+      const ratio = (dist - innerDist) / rampSpan;
+      const smooth = ratio * ratio * (3 - 2 * ratio); // smoothstep anti-aliasing
+      out[i] = Math.min(origA, Math.round(smooth * 255));
+    }
+  }
+
+  return out;
+}
+
+/**
+ * Interactive Magic Wand Tool:
+ * Erases either a connected enclosed pocket (Contiguous BFS flood-fill) or all matching-color
+ * pixels across the canvas, with smooth 1px edge anti-aliasing and full Undo/Redo support.
+ */
+export function applyMagicWandMask(
+  imageData: ImageData,
+  currentMask: Uint8ClampedArray,
+  seedX: number,
+  seedY: number,
+  tolerancePercent: number,
+  contiguous: boolean
+): Uint8ClampedArray {
+  const { width, height, data } = imageData;
+  const total = width * height;
+  const sx = Math.max(0, Math.min(width - 1, Math.round(seedX)));
+  const sy = Math.max(0, Math.min(height - 1, Math.round(seedY)));
+  const seedIdx = sy * width + sx;
+  const seedP = seedIdx * 4;
+
+  const sr = data[seedP];
+  const sg = data[seedP + 1];
+  const sb = data[seedP + 2];
+
+  const tol = Math.max(1, Math.min(100, tolerancePercent));
+  const outerDist = 8 + (tol / 100) * 185;
+  const innerDist = outerDist * 0.72;
+  const rampSpan = Math.max(1, outerDist - innerDist);
+
+  const colorDist = (idx: number): number => {
+    const p = idx * 4;
+    const dr = data[p] - sr;
+    const dg = data[p + 1] - sg;
+    const db = data[p + 2] - sb;
+    return Math.sqrt((2 * dr * dr + 4 * dg * dg + 3 * db * db) / 9);
+  };
+
+  const out = new Uint8ClampedArray(currentMask);
+
+  if (!contiguous) {
+    for (let i = 0; i < total; i++) {
+      if (out[i] === 0) continue;
+      const d = colorDist(i);
+      if (d <= innerDist) {
+        out[i] = 0;
+      } else if (d < outerDist) {
+        const ratio = (d - innerDist) / rampSpan;
+        const nextA = Math.round(ratio * out[i]);
+        if (nextA < out[i]) out[i] = nextA;
+      }
+    }
+    return out;
+  }
+
+  // Contiguous (Connected Area Only) 4-way BFS flood-fill
+  const visited = new Uint8Array(total);
+  const matched = new Uint8Array(total);
+  const queue = new Int32Array(total);
+  let head = 0;
+  let tail = 0;
+
+  visited[seedIdx] = 1;
+  matched[seedIdx] = 1;
+  queue[tail++] = seedIdx;
+  out[seedIdx] = 0;
+
+  while (head < tail) {
+    const idx = queue[head++];
+    const x = idx % width;
+    const y = (idx - x) / width;
+
+    const visitNeighbor = (nIdx: number) => {
+      if (visited[nIdx]) return;
+      visited[nIdx] = 1;
+      const d = colorDist(nIdx);
+      if (d <= outerDist) {
+        matched[nIdx] = 1;
+        if (d <= innerDist) {
+          out[nIdx] = 0;
+        } else {
+          const ratio = (d - innerDist) / rampSpan;
+          const nextA = Math.round(ratio * out[nIdx]);
+          if (nextA < out[nIdx]) out[nIdx] = nextA;
+        }
+        queue[tail++] = nIdx;
+      }
+    };
+
+    if (x > 0) visitNeighbor(idx - 1);
+    if (x < width - 1) visitNeighbor(idx + 1);
+    if (y > 0) visitNeighbor(idx - width);
+    if (y < height - 1) visitNeighbor(idx + width);
+  }
+
+  // Soft 1px anti-aliasing along the flood-fill boundary to eliminate jagged stair-steps
+  for (let i = 0; i < total; i++) {
+    if (matched[i] || out[i] === 0) continue;
+    const x = i % width;
+    const y = (i - x) / width;
+    const touchesErased =
+      (x > 0 && matched[i - 1]) ||
+      (x < width - 1 && matched[i + 1]) ||
+      (y > 0 && matched[i - width]) ||
+      (y < height - 1 && matched[i + width]);
+    if (touchesErased) {
+      const d = colorDist(i);
+      if (d < outerDist * 1.35) {
+        const edgeRatio = Math.min(1, Math.max(0.15, (d - outerDist * 0.85) / (outerDist * 0.5)));
+        out[i] = Math.min(out[i], Math.round(edgeRatio * out[i]));
+      }
+    }
+  }
+
+  return out;
+}
+
 /**
  * Downsamples an ImageData + alphaMask cleanly ONLY for interactive viewport preview
  * on very large (>1080px) photos so slider drags remain 60fps. Exports always run at full resolution.
