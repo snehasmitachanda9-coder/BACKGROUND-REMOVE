@@ -5,6 +5,9 @@ const MODEL_CACHE_NAME = 'jit-mediapipe-models-v1';
 const IDB_NAME = 'jit-mediapipe-idb';
 const IDB_STORE = 'models';
 
+const MEDIAPIPE_WASM_CDN =
+  'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.3.0/wasm';
+
 const MODEL_URLS: Record<EnginePreference, string> = {
   deeplab_v3:
     'https://storage.googleapis.com/mediapipe-models/image_segmenter/deeplab_v3/float32/1/deeplab_v3.tflite',
@@ -23,21 +26,31 @@ interface SegmentRequest {
   timeoutMs: number;
 }
 
+type ModuleFactoryFn = (moduleArg?: Record<string, unknown>) => Promise<unknown>;
+
 const workerSelf = self as unknown as {
   postMessage: (message: unknown, transfer?: Transferable[]) => void;
   onmessage: ((ev: MessageEvent<SegmentRequest>) => void) | null;
   caches?: CacheStorage;
   location: Location;
-  importScripts?: () => never;
+  importScripts?: (...urls: string[]) => never;
+  ModuleFactory?: ModuleFactoryFn;
+  Module?: Record<string, unknown>;
 };
 
-let wasmFilesetPromise: ReturnType<typeof FilesetResolver.forVisionTasks> | null = null;
+interface ResolvedWasmContext {
+  wasmBinaryPath: string;
+  factory: ModuleFactoryFn;
+}
+
+let wasmContextPromise: Promise<ResolvedWasmContext> | null = null;
+let creationChain: Promise<unknown> = Promise.resolve();
 const modelBufferCache = new Map<EnginePreference, Uint8Array>();
-const segmenterCache = new Map<string, Promise<ImageSegmenter>>();
+const segmenterCache = new Map<EnginePreference, Promise<ImageSegmenter>>();
 
 function ensureModuleWorkerCompatibility(): void {
   // In ES module workers (`type: 'module'`), importScripts is undefined.
-  // MediaPipe's internal loader checks `typeof importScripts === 'function'` before falling back to `await import(...)`.
+  // Keeping a TypeError-throwing stub ensures MediaPipe never touches `document`.
   if (typeof workerSelf.importScripts !== 'function') {
     workerSelf.importScripts = () => {
       throw new TypeError('Module worker uses dynamic ES module import');
@@ -146,16 +159,43 @@ async function fetchModelBufferCached(
   return bytes;
 }
 
-async function getWasmFileset() {
-  ensureModuleWorkerCompatibility();
-  if (!wasmFilesetPromise) {
-    const base = `${workerSelf.location.origin}/mediapipe-wasm`;
-    wasmFilesetPromise = FilesetResolver.forVisionTasks(base, true).catch((err) => {
-      wasmFilesetPromise = null;
-      throw err;
-    });
+async function resolveWasmFromBase(baseUrl: string): Promise<ResolvedWasmContext> {
+  const fileset = await FilesetResolver.forVisionTasks(baseUrl, true);
+  const loaderUrl = fileset.wasmLoaderPath;
+  const binaryUrl = fileset.wasmBinaryPath;
+
+  const mod = (await import(/* @vite-ignore */ loaderUrl)) as {
+    default?: ModuleFactoryFn;
+  };
+  const factory = mod?.default ?? workerSelf.ModuleFactory;
+  if (typeof factory !== 'function') {
+    throw new Error(`MediaPipe ModuleFactory unavailable from ${loaderUrl}`);
   }
-  return wasmFilesetPromise;
+
+  return {
+    wasmBinaryPath: binaryUrl,
+    factory,
+  };
+}
+
+async function getWasmContext(): Promise<ResolvedWasmContext> {
+  ensureModuleWorkerCompatibility();
+  if (!wasmContextPromise) {
+    const localBase = `${workerSelf.location.origin}/mediapipe-wasm`;
+    wasmContextPromise = resolveWasmFromBase(MEDIAPIPE_WASM_CDN)
+      .catch(() => resolveWasmFromBase(localBase))
+      .catch((err) => {
+        wasmContextPromise = null;
+        throw err;
+      });
+  }
+  return wasmContextPromise;
+}
+
+function enqueueWasmCreate<T>(task: () => Promise<T>): Promise<T> {
+  const next = creationChain.then(task, task);
+  creationChain = next.catch(() => undefined);
+  return next;
 }
 
 async function getSegmenter(
@@ -166,26 +206,40 @@ async function getSegmenter(
   if (existing) return existing;
 
   const loader = (async () => {
-    const [fileset, modelBytes] = await Promise.all([
-      getWasmFileset(),
+    const [wasmCtx, modelBytes] = await Promise.all([
+      getWasmContext(),
       fetchModelBufferCached(model, onProgress),
     ]);
 
     onProgress?.(48, 'Initializing MediaPipe Neural Segmenter...');
 
     const createWithDelegate = async (delegate: 'GPU' | 'CPU'): Promise<ImageSegmenter> => {
-      const workerCanvas =
-        typeof OffscreenCanvas !== 'undefined' ? new OffscreenCanvas(1, 1) : undefined;
-      return ImageSegmenter.createFromOptions(fileset, {
-        baseOptions: {
-          // Pass a fresh Uint8Array copy so Emscripten never consumes the cached buffer
-          modelAssetBuffer: new Uint8Array(modelBytes),
-          delegate,
-        },
-        canvas: workerCanvas,
-        runningMode: 'IMAGE',
-        outputConfidenceMasks: true,
-        outputCategoryMask: false,
+      return enqueueWasmCreate(async () => {
+        const workerCanvas =
+          typeof OffscreenCanvas !== 'undefined' ? new OffscreenCanvas(1, 1) : undefined;
+
+        // Re-bind cached ModuleFactory before every createFromOptions call because
+        // MediaPipe clears `self.ModuleFactory = void 0` after initialization (including before GPU->CPU fallback).
+        workerSelf.ModuleFactory = wasmCtx.factory;
+        workerSelf.Module = undefined;
+
+        return ImageSegmenter.createFromOptions(
+          {
+            wasmLoaderPath: '',
+            wasmBinaryPath: wasmCtx.wasmBinaryPath,
+          },
+          {
+            baseOptions: {
+              // Pass a fresh Uint8Array copy so Emscripten never consumes the cached buffer
+              modelAssetBuffer: new Uint8Array(modelBytes),
+              delegate,
+            },
+            canvas: workerCanvas,
+            runningMode: 'IMAGE',
+            outputConfidenceMasks: true,
+            outputCategoryMask: false,
+          }
+        );
       });
     };
 
@@ -684,6 +738,151 @@ function upscaleMaskBilinear(
   return fullMask;
 }
 
+async function runImglyFallback(
+  rgbaBytes: Uint8ClampedArray,
+  workWidth: number,
+  workHeight: number,
+  onProgress: (percent: number, label: string) => void
+): Promise<Uint8ClampedArray> {
+  if (typeof OffscreenCanvas === 'undefined' || typeof createImageBitmap === 'undefined') {
+    throw new Error('OffscreenCanvas unavailable for @imgly fallback');
+  }
+
+  const workCanvas = new OffscreenCanvas(workWidth, workHeight);
+  const ctx = workCanvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx) {
+    throw new Error('Canvas 2D unavailable');
+  }
+
+  const imgData = ctx.createImageData(workWidth, workHeight);
+  imgData.data.set(rgbaBytes);
+  ctx.putImageData(imgData, 0, 0);
+  const inputBlob = await workCanvas.convertToBlob({ type: 'image/png' });
+
+  onProgress(55, 'Switching to backup Neural AI engine...');
+  const { removeBackground } = await import('@imgly/background-removal');
+
+  const inferencePromise = removeBackground(inputBlob, {
+    model: 'isnet_quint8',
+    device: 'cpu',
+    proxyToWorker: false,
+    fetchArgs: { cache: 'force-cache' },
+    output: { format: 'image/png', quality: 1 },
+  });
+
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    setTimeout(() => reject(new Error('Backup neural engine timeout')), 9000);
+  });
+
+  const outBlob = await Promise.race([inferencePromise, timeoutPromise]);
+  const bitmap = await createImageBitmap(outBlob);
+  try {
+    const outCanvas = new OffscreenCanvas(workWidth, workHeight);
+    const outCtx = outCanvas.getContext('2d', { willReadFrequently: true });
+    if (!outCtx) throw new Error('Output canvas unavailable');
+    outCtx.drawImage(bitmap, 0, 0, workWidth, workHeight);
+    const outBytes = outCtx.getImageData(0, 0, workWidth, workHeight).data;
+    const rawAlpha = new Uint8ClampedArray(workWidth * workHeight);
+    for (let i = 0; i < rawAlpha.length; i++) {
+      rawAlpha[i] = outBytes[i * 4 + 3];
+    }
+    return rawAlpha;
+  } finally {
+    bitmap.close();
+  }
+}
+
+function offlineBorderFallbackMask(
+  data: Uint8ClampedArray,
+  width: number,
+  height: number
+): Uint8ClampedArray {
+  const total = width * height;
+  const alphaMask = new Uint8ClampedArray(total).fill(255);
+  const samples: Array<[number, number, number]> = [];
+  const stepX = Math.max(1, Math.floor(width / 24));
+  const stepY = Math.max(1, Math.floor(height / 24));
+
+  for (let x = 0; x < width; x += stepX) {
+    const t = x * 4;
+    const b = ((height - 1) * width + x) * 4;
+    samples.push([data[t], data[t + 1], data[t + 2]]);
+    samples.push([data[b], data[b + 1], data[b + 2]]);
+  }
+  for (let y = 0; y < height; y += stepY) {
+    const l = y * width * 4;
+    const r = (y * width + width - 1) * 4;
+    samples.push([data[l], data[l + 1], data[l + 2]]);
+    samples.push([data[r], data[r + 1], data[r + 2]]);
+  }
+
+  const palette: Array<[number, number, number]> = [];
+  for (const s of samples) {
+    if (!palette.some((p) => Math.hypot(s[0] - p[0], s[1] - p[1], s[2] - p[2]) < 22)) {
+      palette.push(s);
+      if (palette.length >= 16) break;
+    }
+  }
+
+  const minColorDist = (r: number, g: number, b: number) => {
+    let best = 999;
+    for (let i = 0; i < palette.length; i++) {
+      const p = palette[i];
+      const d = Math.hypot(r - p[0], g - p[1], b - p[2]);
+      if (d < best) best = d;
+    }
+    return best;
+  };
+
+  const tol = 32;
+  const visited = new Uint8Array(total);
+  const queue = new Int32Array(total);
+  let head = 0;
+  let tail = 0;
+
+  const trySeed = (idx: number) => {
+    if (visited[idx]) return;
+    visited[idx] = 1;
+    const p = idx * 4;
+    if (data[p + 3] < 25 || minColorDist(data[p], data[p + 1], data[p + 2]) <= tol) {
+      alphaMask[idx] = 0;
+      queue[tail++] = idx;
+    }
+  };
+
+  for (let x = 0; x < width; x++) {
+    trySeed(x);
+    trySeed((height - 1) * width + x);
+  }
+  for (let y = 0; y < height; y++) {
+    trySeed(y * width);
+    trySeed(y * width + width - 1);
+  }
+
+  while (head < tail) {
+    const idx = queue[head++];
+    const x = idx % width;
+    const y = (idx - x) / width;
+
+    const visit = (nIdx: number) => {
+      if (visited[nIdx]) return;
+      visited[nIdx] = 1;
+      const p = nIdx * 4;
+      if (data[p + 3] < 25 || minColorDist(data[p], data[p + 1], data[p + 2]) <= tol) {
+        alphaMask[nIdx] = 0;
+        queue[tail++] = nIdx;
+      }
+    };
+
+    if (x > 0) visit(idx - 1);
+    if (x < width - 1) visit(idx + 1);
+    if (y > 0) visit(idx - width);
+    if (y < height - 1) visit(idx + width);
+  }
+
+  return alphaMask;
+}
+
 async function handleSegmentRequest(req: SegmentRequest): Promise<void> {
   const { id, rgbaBuffer, width, height, model, maxInferenceDim, timeoutMs } = req;
 
@@ -699,7 +898,9 @@ async function handleSegmentRequest(req: SegmentRequest): Promise<void> {
   const workWidth = Math.max(1, Math.round(width * scale));
   const workHeight = Math.max(1, Math.round(height * scale));
 
+  let workBytes: Uint8ClampedArray = fullData;
   let inferenceSource: OffscreenCanvas | ImageData;
+
   if (typeof OffscreenCanvas !== 'undefined') {
     const fullCanvas = new OffscreenCanvas(width, height);
     const fCtx = fullCanvas.getContext('2d', { willReadFrequently: true });
@@ -717,6 +918,7 @@ async function handleSegmentRequest(req: SegmentRequest): Promise<void> {
           wCtx.imageSmoothingEnabled = true;
           wCtx.imageSmoothingQuality = 'high';
           wCtx.drawImage(fullCanvas, 0, 0, workWidth, workHeight);
+          workBytes = wCtx.getImageData(0, 0, workWidth, workHeight).data;
           inferenceSource = workCanvas;
         } else {
           inferenceSource = fullCanvas;
@@ -729,48 +931,60 @@ async function handleSegmentRequest(req: SegmentRequest): Promise<void> {
     inferenceSource = new ImageData(fullData, width, height);
   }
 
-  let activeModel: EnginePreference = model;
-  const runWithTimeout = async () => {
-    let primary = await runMediaPipeMask(
-      activeModel,
-      inferenceSource,
-      workWidth,
-      workHeight,
-      postProgress
-    );
+  let activeModelLabel: string = model;
+  let rawMask: Uint8ClampedArray;
 
-    // If general DeepLab v3 finds nearly empty foreground (e.g. tight close-up selfie), cross-check with Selfie Multiclass
-    if (activeModel === 'deeplab_v3' && primary.fgCoverage < 0.015) {
-      postProgress(74, 'Checking portrait segmentation precision...');
-      const selfie = await runMediaPipeMask(
-        'selfie_multiclass',
+  try {
+    const runMediaPipeWithTimeout = async () => {
+      let currentModel: EnginePreference = model;
+      let primary = await runMediaPipeMask(
+        currentModel,
         inferenceSource,
         workWidth,
         workHeight,
         postProgress
       );
-      if (selfie.fgCoverage > primary.fgCoverage && selfie.fgCoverage > 0.02) {
-        primary = selfie;
-        activeModel = 'selfie_multiclass';
+
+      // If general DeepLab v3 finds nearly empty foreground (e.g. tight close-up selfie), cross-check with Selfie Multiclass
+      if (currentModel === 'deeplab_v3' && primary.fgCoverage < 0.015) {
+        postProgress(74, 'Checking portrait segmentation precision...');
+        const selfie = await runMediaPipeMask(
+          'selfie_multiclass',
+          inferenceSource,
+          workWidth,
+          workHeight,
+          postProgress
+        );
+        if (selfie.fgCoverage > primary.fgCoverage && selfie.fgCoverage > 0.02) {
+          primary = selfie;
+          currentModel = 'selfie_multiclass';
+        }
       }
+
+      activeModelLabel = currentModel;
+      return primary.rawAlpha;
+    };
+
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      setTimeout(
+        () => reject(new Error('MediaPipe initialization timeout')),
+        Math.max(8000, timeoutMs)
+      );
+    });
+
+    rawMask = await Promise.race([runMediaPipeWithTimeout(), timeoutPromise]);
+  } catch {
+    // Automatic fallback 1: @imgly/background-removal neural AI
+    try {
+      rawMask = await runImglyFallback(workBytes, workWidth, workHeight, postProgress);
+      activeModelLabel = 'isnet_quint8 (fallback)';
+    } catch {
+      // Automatic fallback 2: Local smart border-flood cutout so user never hits an error
+      postProgress(76, 'Applying smart edge cutout fallback...');
+      rawMask = offlineBorderFallbackMask(workBytes, workWidth, workHeight);
+      activeModelLabel = 'smart_edge (offline fallback)';
     }
-
-    return primary.rawAlpha;
-  };
-
-  const timeoutPromise = new Promise<never>((_, reject) => {
-    setTimeout(
-      () =>
-        reject(
-          new Error(
-            'MediaPipe AI took too long to initialize. Please check your connection and try again.'
-          )
-        ),
-      Math.max(8000, timeoutMs)
-    );
-  });
-
-  const rawMask = await Promise.race([runWithTimeout(), timeoutPromise]);
+  }
 
   postProgress(86, 'Filling holes & removing floating specks...');
   const cleanWorkMask = postProcessNeuralMask(rawMask, workWidth, workHeight);
@@ -785,7 +999,7 @@ async function handleSegmentRequest(req: SegmentRequest): Promise<void> {
       id,
       type: 'result',
       alphaBuffer,
-      modelUsed: activeModel,
+      modelUsed: activeModelLabel,
     },
     [alphaBuffer]
   );
